@@ -1,0 +1,85 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (for example v1.4.0)"
+        required: true
+        default: "v1.4.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pyinstaller
+
+      - name: Run unit tests
+        run: python -m unittest discover -s tests
+
+      - name: Build onedir bundle
+        run: pyinstaller --noconfirm --clean photo_sorter.spec
+
+      - name: Set up Java 17 (Android build)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Build Android APK (debug build, auto debug-signed; no private keys needed)
+        shell: pwsh
+        run: |
+          gradle -p android assembleDebug --no-daemon
+          if (-not (Test-Path "android/app/build/outputs/apk/debug/app-debug.apk")) {
+            throw "Android APK was not produced"
+          }
+          Copy-Item "android/app/build/outputs/apk/debug/app-debug.apk" "PhotoSorter-mobile.apk" -Force
+
+      - name: Package release archive and checksums
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "dist/PhotoSorter/PhotoSorter.exe")) {
+            throw "Build output dist/PhotoSorter/PhotoSorter.exe was not found"
+          }
+          Copy-Item -Path "LICENSE" -Destination "dist/PhotoSorter/LICENSE" -Force
+          Copy-Item -Path "NOTICE.md" -Destination "dist/PhotoSorter/NOTICE.md" -Force
+          Compress-Archive -Path "dist/PhotoSorter" -DestinationPath "PhotoSorter-win-x64.zip" -Force
+          $lines = @()
+          foreach ($f in @("PhotoSorter-win-x64.zip", "PhotoSorter-mobile.apk")) {
+            $hash = (Get-FileHash $f -Algorithm SHA256).Hash.ToLower()
+            $lines += "$hash  $f"
+          }
+          $lines | Set-Content -Path "SHA256SUMS.txt" -Encoding ascii
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+          name: PhotoSorter ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+          files: |
+            PhotoSorter-win-x64.zip
+            PhotoSorter-mobile.apk
+            SHA256SUMS.txt
+          generate_release_notes: true

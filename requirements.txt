@@ -1,0 +1,6 @@
+# PhotoSorter runtime requirements
+# Python 3.11+ is required (3.12 recommended).
+Pillow>=10.0.0
+
+# Optional: only needed for the browser UI smoke test (tests/ui_smoke.py).
+# Install with: pip install "playwright>=1.40.0" && python -m playwright install msedge

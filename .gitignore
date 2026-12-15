@@ -1,0 +1,44 @@
+# photo-sorter —— ignore runtime artifacts and build outputs; sources and tests stay tracked
+__pycache__/
+*.py[cod]
+*.pyc
+*.pyo
+*.egg-info/
+.venv/
+venv/
+env/
+
+# Build outputs (PyInstaller)
+build/
+dist/
+*.manifest
+
+# Runtime data / local caches (default runtime dir is %LOCALAPPDATA%\PhotoSorter)
+data/
+logs/
+config.json
+*.log
+*.tmp
+.pytest_cache/
+.coverage
+htmlcov/
+.idea/
+.vscode/
+Thumbs.db
+.DS_Store
+
+# Temporary test/export directories
+/tmp/
+
+# 安卓工程构建产物（绝不把二进制或构建缓存提交进 Git）
+android/.gradle/
+android/app/build/
+android/build/
+android/dist/
+android/local.properties
+android/.idea/
+android/*.iml
+android/app/*.iml
+android/app/src/main/assets/
+*.apk
+*.keystore

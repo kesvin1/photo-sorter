@@ -1,0 +1,61 @@
+<!doctype html>
+<!--
+-->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light">
+<title>照片筛选器 · 手机连接</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%232563eb'/%3E%3Cpath d='M5 6h14v12H5z' fill='%23fff'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="mobile.css">
+<!--PS_BRIDGE_DEFAULT-->
+</head>
+<body class="connect-page">
+  <div class="connect-wrap">
+    <header class="connect-head">
+      <div class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24"><path d="M4 5.5A1.5 1.5 0 0 1 5.5 4h13A1.5 1.5 0 0 1 20 5.5v13A1.5 1.5 0 0 1 18.5 20h-13A1.5 1.5 0 0 1 4 18.5v-13Zm2 9.1 3.4-3.6 2.7 2.8 2.2-2.4L18 16H6v-1.4Z"/></svg>
+      </div>
+      <h1>手机连接照片筛选器</h1>
+      <p>只搭桥不中转：配对码只用来交换电脑直连地址，照片/视频始终走直连，不经过桥接服务器。</p>
+    </header>
+
+    <section class="connect-card" id="connect-form">
+      <label for="connect-bridge">桥接服务地址</label>
+      <input id="connect-bridge" type="url" inputmode="url" autocomplete="off"
+             spellcheck="false" placeholder="http://192.168.1.10:8799">
+      <label for="connect-code">配对码</label>
+      <input id="connect-code" type="text" inputmode="text" maxlength="16" autocapitalize="characters"
+             autocomplete="off" spellcheck="false" placeholder="电脑端「手机连接」显示的配对码（6-16 位字母/数字）">
+      <button id="connect-submit" type="button" class="btn primary big">查找并直连</button>
+      <p class="connect-status" id="connect-status"></p>
+      <div class="connect-candidates" id="connect-candidates" aria-live="polite"></div>
+    </section>
+
+    <section class="connect-card connect-direct">
+      <h3>已经在同一个 Wi-Fi？</h3>
+      <p>如果手机已经能打开电脑上的图库服务，可以直接进入（首次会要求输入桌面顶栏「手机连接」里显示的连接密码）。</p>
+      <a class="btn primary big" id="connect-direct-link" href="./?mobile=1">直接打开图库</a>
+    </section>
+
+    <section class="connect-card connect-p2p hidden" id="connect-p2p-card">
+      <h3>WebRTC P2P 只读连接</h3>
+      <p>局域网 / IPv6 直连不可达时，可用电脑端「手机连接」里显示的连接密码建立点对点只读通道；照片/视频只走 P2P，不经过桥接服务器，且全程只读不可修改。</p>
+      <label for="connect-pin">连接密码</label>
+      <input id="connect-pin" type="password" maxlength="64"
+             autocomplete="current-password" placeholder="4-64 位字母/数字/符号（电脑端「手机连接」里设置）">
+      <button id="connect-p2p-submit" type="button" class="btn primary big">通过 WebRTC 只读连接</button>
+      <p class="connect-status" id="connect-p2p-status"></p>
+    </section>
+
+    <p class="connect-hint">
+      电脑端：用 <code>--lan</code> 启动照片筛选器，在顶栏「手机连接」查看直连地址、连接密码与配对码。<br>
+      局域网 IPv4 优先 → 全局 IPv6 直连；都不通时走 WebRTC P2P 只读连接（只搭桥不中转）。
+    </p>
+  </div>
+  <script src="public_signal.js"></script>
+<script src="p2p_client.js"></script>
+  <script src="mobile.js"></script>
+</body>
+</html>
