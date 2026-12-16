@@ -158,6 +158,6 @@ powershell -ExecutionPolicy Bypass -File android\build_apk.ps1
 
 - **所有权与署名**：归图 GuiTu / PhotoSorter（photo-sorter）由 **caixiaokun** 原创并维护（GitHub: [kesvin1](https://github.com/kesvin1)），依据 [PolyForm Noncommercial License 1.0.0](LICENSE) 授权；转载与分发须保留本署名及 LICENSE、NOTICE 文件。
 - **名称与标识**：本许可不授予使用本项目名称、标识（Logo）或作者署名的品牌/商标权利；任何转发、修改版或衍生作品必须改名（不得继续使用 归图 GuiTu / PhotoSorter / 照片筛选器 等名称与标识），以免与原作者版本混淆。
-- 本项目依据 [PolyForm Noncommercial License 1.0.0](LICENSE) 授权：可免费用于个人及非商业用途；未经作者书面许可，禁止将本项目及其任何部分用于商业用途、转售、付费分发或其他牟利行为。如需商业授权请通过 [GitHub Issues](https://github.com/kesvin1/photo-sorter/issues) 联系作者。
+- 本项目依据 [PolyForm Noncommercial License 1.0.0](LICENSE) 授权：可免费用于个人及非商业用途（具体以 LICENSE 为准）；**禁止未经授权商用**——未经作者书面许可，不得将本项目及其任何部分用于商业用途、转售、付费分发或其他牟利行为。如需商业授权请通过 [GitHub Issues](https://github.com/kesvin1/photo-sorter/issues) 联系作者。
 - 第三方组件与许可见 [NOTICE.md](NOTICE.md)（含 Python runtime、Pillow、Tcl/Tk、PyInstaller bootloader、AndroidX WebKit 等）。
 - 本软件按「现状」提供，不附带任何明示或暗示担保；分类/删除/回收站操作只移动或复制文件，重要数据请自行备份。请在遵守当地法律法规的前提下使用。
