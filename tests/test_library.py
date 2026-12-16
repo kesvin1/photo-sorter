@@ -1374,7 +1374,8 @@ class TrashTests(Base):
     def test_index_keeps_original_absolute_path(self):
         src = self.photo("sub/a.jpg", self.base)
         item = self.trash.add(src)
-        self.assertEqual(Path(item["original_path"]), src.resolve())
+        # 统一 canonical 化，避免 Windows 8.3 短路径（如 RUNNER~1）与长路径比较误报
+        self.assertEqual(Path(item["original_path"]).resolve(), src.resolve())
 
     def test_restore_back_to_original_path(self):
         src = self.photo("sub/a.jpg", self.base)
@@ -1525,7 +1526,8 @@ class TrashTests(Base):
         self.assertEqual(changed, 1)
         again = self.trash.find(item["id"])
         self.assertEqual(again["original_rel"], "人像/a.jpg")
-        self.assertEqual(Path(again["original_path"]), self.lib / "人像" / "a.jpg")
+        self.assertEqual(Path(again["original_path"]).resolve(),
+                         (self.lib / "人像" / "a.jpg").resolve())
         result = self.trash.restore(item["id"])
         self.assertEqual(result["restored_rel"], "人像/a.jpg")
         self.assertTrue((self.lib / "人像" / "a.jpg").exists())
@@ -1540,7 +1542,8 @@ class TrashTests(Base):
         self.assertEqual(changed, 2)
         self.assertEqual(self.trash.find(it_a["id"])["original_rel"], "a.jpg")
         self.assertEqual(self.trash.find(it_b["id"])["original_rel"], "sub/b.jpg")
-        self.assertEqual(Path(self.trash.find(it_a["id"])["original_path"]), self.lib / "a.jpg")
+        self.assertEqual(Path(self.trash.find(it_a["id"])["original_path"]).resolve(),
+                         (self.lib / "a.jpg").resolve())
         result = self.trash.restore(it_a["id"])
         self.assertEqual(result["restored_rel"], "a.jpg")
         self.assertTrue((self.lib / "a.jpg").exists())
