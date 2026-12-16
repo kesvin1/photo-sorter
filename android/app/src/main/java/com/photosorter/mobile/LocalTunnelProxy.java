@@ -35,7 +35,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class LocalTunnelProxy {
     public static final String APP_ORIGIN = "https://appassets.androidplatform.net";
     private static final int MAX_HEADER_BYTES = 64 * 1024;
-    private static final int MAX_REQUEST_BODY = 512 * 1024;
+    private static final int MAX_REQUEST_BODY = 32 * 1024 * 1024;
 
     private final NativeUdpTunnel tunnel;
     private volatile ServerSocket serverSocket;
@@ -233,7 +233,8 @@ public final class LocalTunnelProxy {
         appendCors(sb, origin);
         sb.append("Access-Control-Allow-Methods: GET, HEAD, POST, OPTIONS\r\n");
         sb.append("Access-Control-Allow-Headers: Range, Content-Type, X-PhotoSorter, ")
-                .append("X-PS-Proxy-Token\r\n");
+                .append("Authorization, X-PS-Proxy-Token, X-PS-Sha256, X-PS-Filename, ")
+                .append("X-PS-Source, X-PS-Device, X-PS-Mtime\r\n");
         sb.append("Access-Control-Max-Age: 600\r\n");
         String pna = headers.get("access-control-request-private-network");
         if ("true".equalsIgnoreCase(pna)) {
@@ -290,6 +291,13 @@ public final class LocalTunnelProxy {
             if (c < 0x20 || c == 0x7F) return true;
         }
         return false;
+    }
+
+    private static void putForwardHeader(Map<String, String> headers, Map<String, String> fwd,
+                                         String lowerKey, String outKey) {
+        String value = headers.get(lowerKey);
+        if (value == null || value.isEmpty()) return;
+        fwd.put(outKey, value.replace("\r", " ").replace("\n", " ").replace("\0", " "));
     }
 
     private static byte[] readFully(InputStream in, int len) {
@@ -372,22 +380,24 @@ public final class LocalTunnelProxy {
                 writeError(out, 400, "bad_request", "路径非法", origin);
                 return;
             }
-            byte[] body = new byte[0];
+            long contentLength = 0L;
             String cl = headers.get("content-length");
             if (cl != null && !cl.isEmpty()) {
-                int len;
                 try {
-                    len = Integer.parseInt(cl.trim());
+                    contentLength = Long.parseLong(cl.trim());
                 } catch (NumberFormatException e) {
                     writeError(out, 400, "bad_request", "Content-Length 非法", origin);
                     return;
                 }
-                if (len < 0 || len > MAX_REQUEST_BODY) {
+                if (contentLength < 0 || contentLength > MAX_REQUEST_BODY) {
                     writeError(out, 413, "too_large", "请求体超过上限", origin);
                     return;
                 }
-                body = readFully(in, len);
-                if (body == null) return;
+            }
+            String transferEnc = headers.get("transfer-encoding");
+            if (transferEnc != null && !transferEnc.trim().isEmpty()) {
+                writeError(out, 411, "length_required", "需要 Content-Length（不支持分块传输）", origin);
+                return;
             }
             if (tunnel == null || !tunnel.isReady()) {
                 writeError(out, 503, "native_tunnel_not_connected", "原生加密直连尚未连接", origin);
@@ -401,17 +411,24 @@ public final class LocalTunnelProxy {
                 fwd.put("Content-Type", (ct != null && !ct.isEmpty()) ? ct : "application/json");
                 String xs = headers.get("x-photosorter");
                 if (xs != null && !xs.isEmpty()) fwd.put("X-PhotoSorter", xs);
+                putForwardHeader(headers, fwd, "x-ps-sha256", "X-PS-Sha256");
+                putForwardHeader(headers, fwd, "x-ps-filename", "X-PS-Filename");
+                putForwardHeader(headers, fwd, "x-ps-source", "X-PS-Source");
+                putForwardHeader(headers, fwd, "x-ps-device", "X-PS-Device");
+                putForwardHeader(headers, fwd, "x-ps-mtime", "X-PS-Mtime");
             }
             NativeUdpTunnel.TunnelStream stream;
             try {
-                stream = tunnel.openStream(method, target, fwd, body);
+                // 流式转发：直接读 socket 输入流，不把整个请求体读进 byte[]（防 OOM）
+                stream = tunnel.openStreamFrom(method, target, fwd, in, contentLength);
             } catch (IOException e) {
                 writeError(out, 503, "native_tunnel_not_connected", e.getMessage(), origin);
                 return;
             }
             boolean headSent = false;
+            long headTimeoutMs = target.startsWith("/api/backup/upload") ? 180000L : 30000L;
             try {
-                int status = stream.awaitHead(30000);
+                int status = stream.awaitHead(headTimeoutMs);
                 Map<String, String> rh = stream.getResponseHeaders();
                 StringBuilder sb = new StringBuilder();
                 sb.append("HTTP/1.1 ").append(status).append(' ').append(reasonPhrase(status))

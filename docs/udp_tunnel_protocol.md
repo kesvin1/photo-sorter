@@ -1,11 +1,11 @@
 # 原生加密 UDP 穿透通道协议（`photo-sorter-udp-v1`）
 
-PC 端实现 `udp_tunnel.py` · 供 Android（原生 Java `DatagramChannel` +
+Item 90 Part 1 · PC 端实现 `udp_tunnel.py` · 供 Part 2 Android（原生 Java `DatagramChannel` +
 `Cipher("AES/GCM/NoPadding")` + `ECDH P-256` / `HKDF-SHA256`）对齐使用。
 
 > 所有多字节整数均为 **大端（Big-Endian / Network Byte Order）**；所有哈希/指纹输出为小写十六进制。
 > 授权与只读边界与 WebRTC P2P 完全一致：`ReadOnlyPolicy`（GET/HEAD 只读白名单）+ 唯一放行
-> `POST /api/trash`，其余写路由 403 `readonly_mode`；连接密码错误限流复用
+> `POST /api/trash`，其余写路由 403 `readonly_mode`；PIN 错误限流复用
 > `lan_access.LanAccess.authenticate`（与 WebRTC P2P 共用 `"p2p"` 计数键，5 次/60s）。
 > WebRTC `webrtc-host` 保留作为网页/回退通道。
 
@@ -15,11 +15,11 @@ PC 端实现 `udp_tunnel.py` · 供 Android（原生 Java `DatagramChannel` +
 
 1. **信令（经公网 bridge_server）**：只交换临时 ECDH 公钥、双方 nonce、UDP 候选地址，
    信令类型为 `udp_offer` / `udp_answer` / `udp_ice`（同样受 ≤32KB 与媒体前缀过滤限制）。
-2. **原生 UDP 打洞**：双方共享同一棵 P-256 ECDH 密钥 → 派生 `prk_punch`（不含连接密码）→
+2. **原生 UDP 打洞**：双方共享同一棵 P-256 ECDH 密钥 → 派生 `prk_punch`（不含 PIN）→
    `k_punch_c2s` / `k_punch_s2c` 加密轻量 `PUNCH` / `PUNCH_ACK` / `AUTH_FAIL` 帧。
    收到第一个合法 `PUNCH_ACK` 即锁定路径（客户端）；之后每 15s 双向发 `KEEPALIVE`。 
-3. **会话流量**：`prk_traffic = HKDF-Extract(salt, Z || 连接密码字节)` 派生 `k_c2s` / `k_s2c`，
-   未掌握连接密码的客户端无法解开/构造任何合法流量帧（GCM 认证失败）。
+3. **会话流量**：`prk_traffic = HKDF-Extract(salt, Z || PIN)` 派生 `k_c2s` / `k_s2c`，
+   未掌握 PIN 的客户端无法解开/构造任何合法流量帧（GCM 认证失败）。
 4. **可靠多路复用流协议**：`STREAM_OPEN/DATA/FIN/RST` + `SACK`，MTU 安全分片（明文 ≤1200B），
    滑动窗口默认 128 包（可自适应 64..256，约 150–300KB 在途）+ 快重传/RTO + 防重放 1024 窗口。
 
@@ -44,11 +44,11 @@ PC 端实现 `udp_tunnel.py` · 供 Android（原生 Java `DatagramChannel` +
     窗口内已置位 → 重复包丢弃（**先查窗口再解密，解密失败不推进窗口**）。
 - 四个独立密钥方向（各有自己的 prefix/seq 空间/防重放窗口）：
   `k_punch_c2s`、`k_punch_s2c`、`k_c2s`、`k_s2c`。
-- 加密失败的流量包若属于尚未鉴权的会话 = 客户端连接密码错误：主机调用
+- 加密失败的流量包若属于尚未鉴权的会话 = 客户端 PIN 错误：主机调用
   `LanAccess.authenticate("", "p2p")` 记一次失败（401 remaining 递减 → 第 5 次 429 锁定），
-  并用 `k_punch_s2c` 加密的 `AUTH_FAIL` 告知客户端；锁定期内即使连接密码正确也拒绝。
-- PUNCH 与流量包的 nonce prefix 都由 `prk_punch` 派生（**与连接密码无关**）：prefix 不是秘密，
-  只作会话/密钥路由标签；这样才能把连接密码输错的流量包定位到会话并准确限流。
+  并用 `k_punch_s2c` 加密的 `AUTH_FAIL` 告知客户端；锁定期内即使 PIN 正确也拒绝。
+- PUNCH 与流量包的 nonce prefix 都由 `prk_punch` 派生（**与 PIN 无关**）：prefix 不是秘密，
+  只作会话/密钥路由标签；这样才能把 PIN 输错的流量包定位到会话并准确限流。
 
 ---
 
@@ -136,7 +136,7 @@ headers                  （宿主按 p2p_host.ALLOWED_UPSTREAM_HEADERS 过滤�
 ```
 salt        = host_nonce(16B) || client_nonce(16B)
 prk_punch   = HMAC-SHA256(key=salt, data=Z)                      # 32B
-prk_traffic = HMAC-SHA256(key=salt, data=Z || pin_bytes)         # 连接密码 4-64 位可见 ASCII；123456 旧 6 位向量仍是 6B 不变
+prk_traffic = HMAC-SHA256(key=salt, data=Z || PIN_ascii)         # PIN 为 6 位数字 ASCII，共 6B
 ```
 对每个输出执行 `HKDF-Expand(prk, info=label_ascii, L)`：
 ```
@@ -189,9 +189,9 @@ host 方向需 `Authorization: Bearer <host_secret>`；单条 ≤32KB；拒绝�
 3. 客户端收到 answer 同理向宿主候选发 `PUNCH`；收到 `PUNCH` 回 `PUNCH_ACK`（回显 token）；
    **收到第一个 token 匹配的合法 `PUNCH_ACK` 即锁定路径**（记录 peer 地址），停止打洞。
    之后收到任意合法加密包时也会更新 peer 地址（兼容 NAT 端口漂移）。
-4. 客户端发送 `AUTH`（`k_c2s` 加密，`client_id`）→ 宿主用自己连接密码派生的 `k_c2s` 解密：
+4. 客户端发送 `AUTH`（`k_c2s` 加密，`client_id`）→ 宿主用自己 PIN 派生的 `k_c2s` 解密：
    - 成功：`LanAccess.authenticate(pin, "p2p")`（锁定期则拒）通过 → 回 `AUTH_OK`（`k_s2c` 加密）；
-   - 失败：计入连接密码限流，回 `AUTH_FAIL(status, remaining, retry_after)`（`k_punch_s2c` 加密）。
+   - 失败：计入 PIN 限流，回 `AUTH_FAIL(status, remaining, retry_after)`（`k_punch_s2c` 加密）。
    客户端见 `AUTH_OK` 才进入已连接状态；`AUTH_FAIL` 抛 `PinAuthError`（401/429）。
    丢包时客户端每 ~0.45s 重发 `AUTH`（应用层重试，不走可靠窗口）。
 5. 握手完成后双方每 15s 发送 `KEEPALIVE`（可靠窗口外直发，递增 seq）。
@@ -217,7 +217,7 @@ pubB (宿主 65B 未压缩点) =
 
 host_nonce   = 000102030405060708090a0b0c0d0e0f
 client_nonce = 101112131415161718191a1b1c1d1e1f
-连接密码      = "123456"  (旧 6 位数字示例，ASCII 31 32 33 34 35 36；固定向量不变)
+PIN          = "123456"  (ASCII 31 32 33 34 35 36)
 
 ECDH 共享密钥 Z (x 坐标 32B BE) =
   fb0bac40f0ae1f4780a42453b277b89b00aac5f46175426267c10262f790524e

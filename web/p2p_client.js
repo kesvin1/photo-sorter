@@ -2,9 +2,9 @@
  * 照片筛选器 · 纯 JS WebRTC P2P 只读客户端（web/p2p_client.js）
  *
  * 能力：
- *   1. 输入搭桥地址 + 配对码 + 连接密码；先按「局域网 IPv4 → 全局 IPv6」探直连，
+ *   1. 输入搭桥地址 + 配对码 + 6 位 PIN；先按「局域网 IPv4 → 全局 IPv6」探直连，
  *      不通或指定 forceP2P 时通过 /bridge/signal 交换 SDP/ICE 建立 RTCDataChannel；
- *   2. DataChannel 上先做连接密码校验（auth 控制帧，由本机 lan_access 连接密码 + 限流把关），
+ *   2. DataChannel 上先做 PIN 校验（auth 控制帧，由本机 lan_access 6 位 PIN + 限流把关），
  *      未解锁前宿主端拒绝一切数据请求；
  *   3. 只读浏览请求全部经 DataChannel 分片协议（控制帧 JSON + 4 字节大端请求号二进制分片），
  *      支持 Range 请求与 AbortSignal 取消；
@@ -19,13 +19,511 @@
   const query = new URLSearchParams(location.search);
   const PIN_KEY_PREFIX = 'ps_p2p_pin:';
   const READONLY_MODE = 'readonly_mode';
-  // 原地直连适配器保持与 P2P 宿主一致的受限边界：只读白名单 GET/HEAD + 仅 POST /api/trash
+  // Item 112：长高熵配对码 / 二维码密钥工具（20 位，展示按 5 位一组分块；输入允许带连字符/空白）
+  const PAIR_CODE_LEN = 20;
+  const PAIR_CODE_GROUP = 5;
+  const PAIR_CODE_MASK = '•••••-•••••-•••••-•••••';
+  function normalizePairCode(raw) {
+    return String(raw == null ? '' : raw).trim().toUpperCase().replace(/[\s\-_]+/g, '');
+  }
+  function formatPairCode(raw) {
+    const code = normalizePairCode(raw);
+    if (!code) return '';
+    if (code.length === PAIR_CODE_LEN) {
+      const parts = [];
+      for (let i = 0; i < code.length; i += PAIR_CODE_GROUP) {
+        parts.push(code.slice(i, i + PAIR_CODE_GROUP));
+      }
+      return parts.join('-');
+    }
+    return code;
+  }
+  function maskPairCode(raw) {
+    const code = normalizePairCode(raw);
+    return code.length === PAIR_CODE_LEN ? PAIR_CODE_MASK : '••••••';
+  }
+  window.PSPairCode = {
+    LENGTH: PAIR_CODE_LEN,
+    GROUP: PAIR_CODE_GROUP,
+    MASK: PAIR_CODE_MASK,
+    normalize: normalizePairCode,
+    format: formatPairCode,
+    mask: maskPairCode,
+  };
+  // 原地直连 / 原生隧道适配器保持与 P2P 宿主一致的受限边界：
+  // 只读白名单 GET/HEAD + 已鉴权手机整理写白名单（与后端 p2p_host.MOBILE_WRITE_PATHS 对齐）。
   const DIRECT_READONLY_PATHS = new Set([
     '/api/state', '/api/health', '/api/healthz', '/api/categories', '/api/browse',
     '/api/timeline', '/api/unclassified', '/api/favorites', '/api/category',
     '/api/targets', '/api/thumb', '/api/thumbs', '/api/file',
+    '/api/meta/facets', '/api/meta/photos',
+    // Item 113：手机连接就绪后读取电脑端 allowed_writes，识别旧版电脑端并提示中文
+    '/api/p2p/status',
+    // Item 116：照片「ⓘ 具体信息」只读接口
+    '/api/photo/info',
   ]);
-  const DIRECT_ALLOWED_WRITES = new Set(['/api/trash']);
+  const DIRECT_ALLOWED_WRITES = new Set([
+    '/api/trash',
+    '/api/favorite',
+    '/api/categories/add',
+    '/api/classify',
+    '/api/classify/batch',
+    '/api/classify-batch',
+    '/api/classify/progress',
+    '/api/photo/rename',
+    '/api/undo',
+    '/api/mobile/quick-buttons',
+    '/api/backup/check',
+    '/api/backup/upload',
+    '/api/feed/upload',
+  ]);
+
+  // ===========================================================================
+  // Item 115：免费公共信标通道（ntfy.sh 公共免费信令，零配置、不绑定私人 IP）
+  // 与 public_beacon.py / Android BeaconBridge.java 保持完全一致的：
+  //   话题名 = <prefix>-<sha256(prefix+":"+code).hex().slice(0,20)>
+  //   房间消息 kind=register/refresh/unregister；信令 kind=signal（host 发布带数字 id）
+  // 手机端 JS 直接读写 ntfy 公共话题，对上层 P2PClientInstance 暴露与 /bridge/* 等价的
+  // fetch 风格接口，原有 resolve/offer/ICE 逻辑一行不用重写。
+  // ===========================================================================
+  const DEFAULT_BEACON_URL = 'https://ntfy.sh/photosorter-v1';
+  const PUBLIC_STUN_ICE = [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun.cloudflare.com:3478' },
+    { urls: 'stun:stun.miwifi.com:3478' },
+  ];
+
+  function isBeaconBridgeUrl(url) {
+    const text = String(url || '').trim();
+    if (!text) return false;
+    const low = text.toLowerCase();
+    if (low.startsWith('ntfy://')) return true;
+    try {
+      const u = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(text) ? text : ('https://' + text));
+      const host = String(u.hostname || '').toLowerCase();
+      return host === 'ntfy.sh' || host.endsWith('.ntfy.sh');
+    } catch (_) { return false; }
+  }
+
+  function beaconBaseHttp(url) {
+    const text = String(url || '').trim().replace(/\/+$/, '');
+    if (!text) return '';
+    if (text.toLowerCase().startsWith('ntfy://')) {
+      const rest = text.slice(7);
+      const host = rest.split('/')[0].split(':')[0].toLowerCase();
+      const scheme = (host === '127.0.0.1' || host === 'localhost' || host === '[::1]') ? 'http' : 'https';
+      return scheme + '://' + rest;
+    }
+    if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(text)) return 'https://' + text;
+    return text;
+  }
+
+  function beaconOrigin(url) {
+    const base = beaconBaseHttp(url);
+    try { return new URL(base).origin; } catch (_) { return base; }
+  }
+
+  function beaconPrefix(url) {
+    try {
+      const u = new URL(beaconBaseHttp(url));
+      const parts = u.pathname.split('/').filter(Boolean);
+      const raw = parts.length ? parts[parts.length - 1] : 'photosorter-v1';
+      const clean = raw.replace(/[^A-Za-z0-9_-]/g, '') || 'photosorter';
+      return clean.slice(0, 32);
+    } catch (_) { return 'photosorter-v1'; }
+  }
+
+  // 纯 JS SHA-256（非安全上下文 http 局域网页 crypto.subtle 不可用时仍能派生话题名）
+  const _sha256 = (() => {
+    const K = [
+      0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+      0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+      0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+      0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+      0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+      0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+      0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+      0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    const rotr = (x, n) => ((x >>> n) | (x << (32 - n))) >>> 0;
+    return function sha256Hex(input) {
+      const bytes = new TextEncoder().encode(String(input));
+      const bitLen = bytes.length * 8;
+      const withOne = bytes.length + 1;
+      const padded = new Uint8Array(Math.ceil((withOne + 8) / 64) * 64);
+      padded.set(bytes);
+      padded[bytes.length] = 0x80;
+      const dv = new DataView(padded.buffer);
+      dv.setUint32(padded.length - 8, Math.floor(bitLen / 0x100000000), false);
+      dv.setUint32(padded.length - 4, bitLen >>> 0, false);
+      const h = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+      const w = new Uint32Array(64);
+      for (let off = 0; off < padded.length; off += 64) {
+        for (let i = 0; i < 16; i += 1) w[i] = dv.getUint32(off + i * 4, false);
+        for (let i = 16; i < 64; i += 1) {
+          const s0 = (rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3)) >>> 0;
+          const s1 = (rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10)) >>> 0;
+          w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+        }
+        let [a, b, c, d, e, f, g, hh] = h;
+        for (let i = 0; i < 64; i += 1) {
+          const S1 = (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) >>> 0;
+          const ch = ((e & f) ^ (~e & g)) >>> 0;
+          const t1 = (hh + S1 + ch + K[i] + w[i]) >>> 0;
+          const S0 = (rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) >>> 0;
+          const maj = ((a & b) ^ (a & c) ^ (b & c)) >>> 0;
+          const t2 = (S0 + maj) >>> 0;
+          hh = g; g = f; f = e; e = (d + t1) >>> 0;
+          d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+        }
+        h[0] = (h[0] + a) >>> 0; h[1] = (h[1] + b) >>> 0;
+        h[2] = (h[2] + c) >>> 0; h[3] = (h[3] + d) >>> 0;
+        h[4] = (h[4] + e) >>> 0; h[5] = (h[5] + f) >>> 0;
+        h[6] = (h[6] + g) >>> 0; h[7] = (h[7] + hh) >>> 0;
+      }
+      return h.map((v) => v.toString(16).padStart(8, '0')).join('');
+    };
+  })();
+
+  function beaconTopicFor(url, code) {
+    const prefix = beaconPrefix(url);
+    const norm = String(code == null ? '' : code).toUpperCase().replace(/[^A-Z0-9]/g, '');
+    const digest = _sha256(prefix + ':' + norm).slice(0, 20);
+    return (prefix + '-' + digest).slice(0, 64);
+  }
+
+  function beaconNewMid() {
+    try {
+      const b = new Uint8Array(10);
+      crypto.getRandomValues(b);
+      return Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+    } catch (_) {
+      return Math.random().toString(16).slice(2) + Date.now().toString(16);
+    }
+  }
+
+  const beaconPollCache = new Map();
+  function beaconParseLines(text) {
+    const out = [];
+    String(text || '').split(/\r?\n/).forEach((line) => {
+      const s = line.trim();
+      if (!s) return;
+      let item = null;
+      try { item = JSON.parse(s); } catch (_) { return; }
+      if (!item || typeof item !== 'object') return;
+      if (String(item.event || 'message') !== 'message') return;
+      let inner = item.message;
+      if (typeof inner === 'string') {
+        try { inner = JSON.parse(inner); } catch (_) { return; }
+      }
+      if (!inner || typeof inner !== 'object') return;
+      out.push({ ntfy_id: String(item.id || ''), time: Number(item.time) || 0, payload: inner });
+    });
+    return out;
+  }
+
+  async function beaconPoll(url, topic, forceAll) {
+    const origin = beaconOrigin(url);
+    const key = origin + '/' + topic;
+    const now = Date.now();
+    const cached = beaconPollCache.get(key);
+    if (cached && !forceAll && (now - cached.at) < 500) return cached.items.slice();
+    let since = 'all';
+    if (cached && cached.items && cached.items.length) {
+      const times = cached.items.map((x) => Number(x.time) || 0).filter((x) => x > 0);
+      if (times.length) since = String(Math.max(0, Math.max(...times) - 2));
+    }
+    const urlText = `${origin}/${encodeURIComponent(topic)}/json?poll=1&since=${encodeURIComponent(since)}`;
+    const res = await nativeFetch(urlText, { cache: 'no-store', credentials: 'omit' });
+    if (!res.ok) throw new Error('公共信标轮询失败（HTTP ' + res.status + '）');
+    let text = '';
+    try { text = await res.text(); } catch (_) { text = ''; }
+    const fresh = beaconParseLines(text);
+    const items = [];
+    const seen = new Set();
+    const prev = (cached && since !== 'all') ? cached.items : [];
+    prev.forEach((it) => {
+      const k = it.ntfy_id || (String(it.time) + JSON.stringify(it.payload));
+      if (seen.has(k)) return;
+      seen.add(k);
+      items.push(it);
+    });
+    fresh.forEach((it) => {
+      const k = it.ntfy_id || (String(it.time) + JSON.stringify(it.payload));
+      if (seen.has(k)) return;
+      seen.add(k);
+      items.push(it);
+    });
+    beaconPollCache.set(key, { at: now, items: items.slice(-1200) });
+    return items;
+  }
+
+  async function beaconPublish(url, topic, envelope) {
+    const origin = beaconOrigin(url);
+    const res = await nativeFetch(`${origin}/${encodeURIComponent(topic)}`, {
+      method: 'POST',
+      cache: 'no-store',
+      credentials: 'omit',
+      headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+      body: JSON.stringify(envelope),
+    });
+    let data = null;
+    try { data = await res.json(); } catch (_) { data = null; }
+    if (!res.ok) {
+      throw new Error((data && (data.error || data.message)) || ('公共信标发布失败（HTTP ' + res.status + '）'));
+    }
+    return data || {};
+  }
+
+  function beaconJsonResponse(status, data) {
+    const body = data && typeof data === 'object' ? data : { ok: status >= 200 && status < 300 };
+    return {
+      ok: status >= 200 && status < 300,
+      status,
+      json: async () => body,
+      text: async () => JSON.stringify(body),
+      clone() { return beaconJsonResponse(status, body); },
+    };
+  }
+
+  function beaconCodeOf(raw) {
+    return String(raw == null ? '' : raw).toUpperCase().replace(/[^A-Z0-9]/g, '');
+  }
+
+  async function beaconRoomState(url, code) {
+    const topic = beaconTopicFor(url, code);
+    const items = await beaconPoll(url, topic, true);
+    let latest = null;
+    items.forEach((it) => {
+      const p = it.payload || {};
+      const kind = String(p.kind || '');
+      if (kind !== 'register' && kind !== 'refresh' && kind !== 'unregister') return;
+      if (beaconCodeOf(p.code) !== beaconCodeOf(code)) return;
+      if (!latest || Number(p.ts || 0) >= Number(latest.ts || 0)) latest = p;
+    });
+    return { topic, items, latest };
+  }
+
+  async function beaconResolveRaw(url, code) {
+    const norm = beaconCodeOf(code);
+    if (norm.length < 4) return beaconJsonResponse(404, { ok: false, error: '配对码不存在或已过期' });
+    let state;
+    try {
+      state = await beaconRoomState(url, norm);
+    } catch (e) {
+      return beaconJsonResponse(502, { ok: false, error: (e && e.message) || '公共信标网络不可达' });
+    }
+    const latest = state.latest;
+    const now = Date.now() / 1000;
+    if (!latest || latest.kind === 'unregister') {
+      return beaconJsonResponse(404, { ok: false, error: '配对码不存在或已过期' });
+    }
+    const ts = Number(latest.ts || 0);
+    const ttl = Number(latest.ttl || 900);
+    if (!ts || (now - ts) > ttl) {
+      return beaconJsonResponse(404, { ok: false, error: '配对码不存在或已过期' });
+    }
+    return beaconJsonResponse(200, {
+      ok: true, code: norm,
+      candidates: Array.isArray(latest.candidates) ? latest.candidates : [],
+      ice_servers: PUBLIC_STUN_ICE,
+      stun_urls: ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478', 'stun:stun.miwifi.com:3478'],
+      expires_in: Math.max(0, ttl - Math.max(0, now - ts)),
+      relay_policy: 'address-exchange-only',
+    });
+  }
+
+  // 兼容 /bridge/* 路径的 beaconFetch：返回 Response 风格对象，供 P2PClientInstance 原样调用
+  async function beaconFetch(url, pathWithQuery, opts) {
+    const optsObj = opts || {};
+    const method = String(optsObj.method || 'GET').toUpperCase();
+    const parsed = new URL(pathWithQuery, 'http://beacon.local');
+    const path = parsed.pathname;
+    const q = parsed.searchParams;
+    try {
+      if (path === '/bridge/health') {
+        return beaconJsonResponse(200, { ok: true, service: 'photo-sorter-public-beacon', mode: 'ntfy-public' });
+      }
+      if (path === '/bridge/resolve') {
+        return await beaconResolveRaw(url, q.get('code') || '');
+      }
+      if (path === '/bridge/signal' && method === 'GET') {
+        const code = beaconCodeOf(q.get('code') || '');
+        const role = String(q.get('role') || '').toLowerCase();
+        const clientId = String(q.get('client_id') || 'default');
+        let after = parseInt(q.get('after') || '0', 10) || 0;
+        if (after < 0) after = 0;
+        const syncOnly = after >= 999999999;
+        const state = await beaconRoomState(url, code);
+        const latestRoom = state.latest;
+        if (!latestRoom || latestRoom.kind === 'unregister') {
+          return beaconJsonResponse(404, { ok: false, error: '配对码不存在或已过期' });
+        }
+        const roomTs = Number(latestRoom.ts || 0);
+        const ttl = Number(latestRoom.ttl || 900);
+        const now = Date.now() / 1000;
+        if (roomTs && (now - roomTs) > ttl) {
+          return beaconJsonResponse(404, { ok: false, error: '配对码不存在或已过期' });
+        }
+        const messages = [];
+        let latestId = 0;
+        state.items.forEach((it) => {
+          const p = it.payload || {};
+          if (p.kind !== 'signal') return;
+          if (beaconCodeOf(p.code) !== code) return;
+          const msgTs = Number(it.time || p.ts || 0);
+          if (msgTs && msgTs < roomTs - 3) return;
+          const fromRole = String(p.from_role || (p.from === 'host' ? 'host' : 'client'));
+          const toRole = String(p.to_role || (p.to === 'host' ? 'host' : 'client'));
+          if (role === 'host') {
+            if (fromRole === 'host') return;
+            if (toRole !== 'host' && p.to !== 'host' && p.to !== '*') return;
+          } else if (role === 'client') {
+            if (fromRole === 'client' && String(p.client_id || '') === clientId) return;
+            if (toRole !== 'client' && p.to !== 'client' && p.to !== '*') return;
+            const target = String(p.to_client || p.client_id || '');
+            if (fromRole === 'host' && target && target !== clientId) return;
+          }
+          let sid = 0;
+          if (fromRole === 'host' && Number.isFinite(Number(p.id))) sid = Number(p.id);
+          if (!sid) sid = Math.max(latestId + 1, Math.floor(Number(p.ts || now) * 1000) * 1000);
+          if (sid > latestId) latestId = sid;
+          if (syncOnly || sid <= after) return;
+          messages.push({
+            id: sid, from: fromRole === 'host' ? 'host' : (p.from || 'client'),
+            to: p.to || role, payload: p.payload && typeof p.payload === 'object' ? p.payload : {},
+            ts: Number(p.ts || 0), from_role: fromRole, to_role: toRole,
+            client_id: String(p.client_id || ''), to_client: String(p.to_client || ''),
+          });
+        });
+        messages.sort((a, b) => Number(a.id) - Number(b.id));
+        const next = messages.length ? Number(messages[messages.length - 1].id) : after;
+        return beaconJsonResponse(200, {
+          ok: true, code, messages, next, latest_id: latestId,
+          expires_in: Math.max(0, ttl - Math.max(0, now - roomTs)),
+        });
+      }
+      if (path === '/bridge/signal' && method === 'POST') {
+        let body = {};
+        try { body = JSON.parse(String(optsObj.body || '{}')); } catch (_) { body = {}; }
+        const code = beaconCodeOf(body.code || '');
+        const state = await beaconRoomState(url, code);
+        const latestRoom = state.latest;
+        if (!latestRoom || latestRoom.kind === 'unregister') {
+          return beaconJsonResponse(404, { ok: false, error: '配对码不存在或已过期' });
+        }
+        const sender = String(body.from || 'client').toLowerCase();
+        const fromRole = sender === 'host' ? 'host' : 'client';
+        const receiver = String(body.to || (fromRole === 'host' ? 'client' : 'host'));
+        const env = {
+          v: 1, kind: 'signal', code,
+          from_role: fromRole, to_role: receiver === 'host' ? 'host' : 'client',
+          from: fromRole === 'host' ? 'host' : 'client', to: receiver,
+          client_id: String(body.client_id || ''),
+          to_client: receiver === 'host' ? '' : String(body.client_id || ''),
+          payload: body.payload && typeof body.payload === 'object' ? body.payload : {},
+          ts: Date.now() / 1000, mid: beaconNewMid(),
+        };
+        try {
+          await beaconPublish(url, state.topic, env);
+        } catch (e) {
+          return beaconJsonResponse(502, { ok: false, error: (e && e.message) || '公共信标发布失败' });
+        }
+        return beaconJsonResponse(200, { ok: true, code, id: 0, queued: 1 });
+      }
+      if (path === '/bridge/signal/ack' && method === 'POST') {
+        return beaconJsonResponse(200, { ok: true, removed: 0, queued: 0 });
+      }
+      if (path.startsWith('/bridge/relay/')) {
+        return beaconJsonResponse(403, { ok: false, error: 'relay_not_supported_on_public_beacon' });
+      }
+      return beaconJsonResponse(404, { ok: false, error: 'not_found' });
+    } catch (e) {
+      return beaconJsonResponse(502, { ok: false, error: (e && e.message) || 'beacon_error' });
+    }
+  }
+
+  async function bridgeFetch(bridgeUrl, pathWithQuery, opts) {
+    if (isBeaconBridgeUrl(bridgeUrl)) return beaconFetch(bridgeUrl, pathWithQuery, opts);
+    return nativeFetch(String(bridgeUrl).replace(/\/+$/, '') + pathWithQuery, opts);
+  }
+
+  // 解析电脑端二维码（LAN /connect 链接、photosorter://pair、或 JSON）：返回 {code, bridge, lan, pin}
+  function parsePairingPayload(raw) {
+    let text = String(raw == null ? '' : raw).trim();
+    const out = { code: '', bridge: '', lan: '', pin: '', mode: 'link' };
+    if (!text) return out;
+    if (text.startsWith('{')) {
+      try {
+        const obj = JSON.parse(text);
+        if (obj && typeof obj === 'object') {
+          out.code = beaconCodeOf(obj.code || obj.pair_code || '');
+          out.bridge = String(obj.bridge || obj.bridge_url || obj.signal || '').trim();
+          out.lan = String(obj.lan || obj.lan_url || obj.address || obj.url || '').trim();
+          out.pin = String(obj.pin || '').replace(/\D/g, '').slice(0, 6);
+          out.mode = 'json';
+          return out;
+        }
+      } catch (_) { /* fallthrough */ }
+    }
+    let u = null;
+    try {
+      if (/^photosorter:\/\//i.test(text)) {
+        u = new URL(text.replace(/^photosorter:\/\//i, 'https://pair/'));
+        out.mode = 'scheme';
+      } else {
+        u = new URL(text);
+        out.mode = 'link';
+      }
+    } catch (_) { return out; }
+    out.code = beaconCodeOf(u.searchParams.get('code') || u.searchParams.get('pair') || '');
+    out.bridge = String(u.searchParams.get('bridge') || u.searchParams.get('bridge_url') || '').trim();
+    out.pin = String(u.searchParams.get('pin') || '').replace(/\D/g, '').slice(0, 6);
+    if (u.protocol === 'http:' || u.protocol === 'https:') {
+      out.lan = u.origin + (u.pathname && u.pathname !== '/connect' ? '' : '');
+    }
+    if (u.hash && u.hash.length > 1) {
+      try {
+        const hp = new URLSearchParams(u.hash.slice(1));
+        if (!out.pin) out.pin = String(hp.get('pin') || '').replace(/\D/g, '').slice(0, 6);
+      } catch (_) {}
+    }
+    return out;
+  }
+
+  window.PSBeaconBridge = {
+    DEFAULT_URL: DEFAULT_BEACON_URL,
+    isBeaconUrl: isBeaconBridgeUrl,
+    baseHttp: beaconBaseHttp,
+    topicFor: beaconTopicFor,
+    sha256Hex: _sha256,
+    resolve: async (url, code) => {
+      const res = await beaconResolveRaw(url || DEFAULT_BEACON_URL, code);
+      const data = await res.json();
+      if (!res.ok) {
+        const err = new Error((data && data.error) || '公共信标查询失败');
+        err.status = res.status;
+        throw err;
+      }
+      return data;
+    },
+    fetch: beaconFetch,
+    parsePairingPayload,
+  };
+
+  // 手机端可写白名单上下文：APK 入口（mobile-entry.html）固定带 ?mobile=1&readonly=1&bridge&code，
+  // 传输层仍按只读白名单把关（DIRECT_ALLOWED_WRITES = p2p_host.MOBILE_WRITE_PATHS），
+  // 但 UI 不能再套用桌面只读隐藏/点击拦截，否则「开始分类」、分类弹层、5 按钮都会被藏掉/拦掉。
+  function isMobileWhitelistContext() {
+    try {
+      if (query.get('mobile') === '1' || query.get('mobile') === 'true') return true;
+      if (String(location.origin || '') === 'https://appassets.androidplatform.net') return true;
+      if (document.documentElement && document.documentElement.classList.contains('mobile-ui')) return true;
+      if (document.body && document.body.classList.contains('mobile-ui')) return true;
+    } catch (_) { /* 忽略 */ }
+    return false;
+  }
 
   let readonly = false;
   let readonlyKind = '';          // 'p2p' | 'direct'
@@ -81,36 +579,12 @@
     } catch (_) { /* 隐私模式忽略 */ }
   }
   function pinStorageKey(code) {
-    return PIN_KEY_PREFIX + String(code || '').trim().toUpperCase();
+    return PIN_KEY_PREFIX + normalizePairCode(code);
   }
-  function removePersistentPin(code) {
-    const key = pinStorageKey(code);
-    try {
-      const prefs = androidPrefs();
-      if (prefs && typeof prefs.setPref === 'function') prefs.setPref(key, '');
-    } catch (_) {}
-    try { localStorage.removeItem(key); } catch (_) {}
-  }
-  function rememberFlagFor(code) {
-    // 入口页在跳转前写入 ps_p2p_remember:<CODE>（'0'=不记住 / '1'=记住）；缺省按旧行为记住
-    try {
-      const key = 'ps_p2p_remember:' + String(code || '').trim().toUpperCase();
-      const v = sessionStorage.getItem(key);
-      if (v === '0') return false;
-      if (v === '1') return true;
-    } catch (_) {}
-    try { if (query.get('remember') === '0') return false; } catch (_) {}
-    return true;
-  }
-  function storePin(bridgeUrl, code, pin, remember) {
+  function storePin(bridgeUrl, code, pin) {
     const value = String(pin == null ? '' : pin);
-    const keep = remember !== false;
-    storageSet(pinStorageKey(code), value, true);     // 本次会话始终保留（刷新/同标签页重连用）
-    if (keep) {
-      storageSet(pinStorageKey(code), value, false);  // 持久：localStorage + APK 原生 SharedPreferences
-    } else {
-      removePersistentPin(code);                      // 未勾选「记住密码」：绝不写持久存储，并清掉旧残留
-    }
+    storageSet(pinStorageKey(code), value, true);     // 本次会话
+    storageSet(pinStorageKey(code), value, false);    // 持久：localStorage + APK 原生 SharedPreferences
   }
   function loadStoredPin(bridgeUrl, code) {
     const key = pinStorageKey(code);
@@ -145,21 +619,9 @@
   function normalizeBridge(raw) {
     let text = String(raw || '').trim().replace(/\/+$/, '');
     if (!text) return '';
-    if (window.PublicSignal && window.PublicSignal.isPublicBridge(text)) return 'public';
-    if (text === 'public' || text.toLowerCase() === 'public:') return 'public';
+    if (/^ntfy:\/\//i.test(text)) return text;
     if (!/^https?:\/\//i.test(text)) text = 'http://' + text;
     return text;
-  }
-
-  // 信标请求分流：公共免费信令（bridgeUrl='public'）走本地 MQTT + 端到端加密传输层；
-  // 自定义信标服务器仍走普通 HTTP（bridge_server.py）。
-  function bridgeFetch(inst, url, init) {
-    try {
-      if (window.PublicSignal && inst && window.PublicSignal.isPublicBridge(inst.bridgeUrl)) {
-        return window.PublicSignal.request(inst, url, init);
-      }
-    } catch (_) {}
-    return nativeFetch(url, init);
   }
 
   function utf8ToBase64(text) {
@@ -193,7 +655,7 @@
     return null;
   }
 
-  // Android 原生加密 UDP 隧道 JS 桥（仅 APK 内有）
+  // Android 原生加密 UDP 隧道 JS 桥（Item 90 Part 2；仅 APK 内有）
   function nativeTunnelBridge() {
     try {
       const b = window.PhotoSorterAndroid;
@@ -212,7 +674,7 @@
       try { st = parseBridgeResult(bridge.nativeTunnelStatus()); } catch (_) { st = null; }
       if (st && st.state === 'connected' && st.connected && st.authOk) return st;
       if (st && st.state === 'auth_failed') {
-        const err = new Error(st.error || '连接密码不正确');
+        const err = new Error(st.error || 'PIN 不正确');
         err.authFailed = true;
         err.status = Number(st.status) || 401;
         err.remaining = Number(st.remaining) || 0;
@@ -434,39 +896,39 @@
     if (document.getElementById('p2p-readonly-style')) return;
     const css = `
       .p2p-readonly-badge{position:fixed;top:8px;left:50%;transform:translateX(-50%);z-index:100000;
-        background:linear-gradient(145deg,rgba(15,23,42,.76),rgba(30,64,175,.62));
-        color:#fff;padding:6px 14px;border-radius:999px;
-        border:1px solid rgba(255,255,255,.55);
-        -webkit-backdrop-filter:blur(20px) saturate(175%);backdrop-filter:blur(20px) saturate(175%);
-        font:650 13px/1.2 system-ui,-apple-system,"Segoe UI",sans-serif;
-        box-shadow:0 10px 28px rgba(15,23,42,.24),inset 0 1px 0 rgba(255,255,255,.42);
-        text-shadow:0 1px 1px rgba(15,23,42,.35);
+        background:var(--glass-bg,rgba(255,255,255,.68));
+        color:var(--ink,#1c1c1e);padding:6px 14px;border-radius:999px;
+        border:1px solid var(--glass-border-color,rgba(255,255,255,.55));
+        -webkit-backdrop-filter:var(--glass-blur,blur(20px) saturate(170%));
+        backdrop-filter:var(--glass-blur,blur(20px) saturate(170%));
+        font:600 13px/1.2 -apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Segoe UI","Microsoft YaHei",sans-serif;
+        box-shadow:var(--glass-shadow,0 12px 32px rgba(0,0,0,.12)),var(--glass-highlight,inset 0 1px 0 rgba(255,255,255,.6));
         pointer-events:none;white-space:nowrap;letter-spacing:.2px}
-      html.ps-readonly .actions-pill,
-      html.ps-readonly #btn-feed, html.ps-readonly #btn-refresh,
-      html.ps-readonly #hero-pick, html.ps-readonly #hero-feed,
-      html.ps-readonly #hero-start-classify, html.ps-readonly #hero-manual,
-      html.ps-readonly #btn-start-classify, html.ps-readonly #btn-add-category,
-      html.ps-readonly #btn-multiselect, html.ps-readonly #btn-select-all,
-      html.ps-readonly #btn-delete-selected, html.ps-readonly #btn-classify-selected,
-      html.ps-readonly #btn-favorite-selected, html.ps-readonly #btn-settings,
-      html.ps-readonly #btn-hotkey-settings, html.ps-readonly #btn-add-subalbum,
-      html.ps-readonly #btn-browse-sort, html.ps-readonly #btn-unclassified-sort,
-      html.ps-readonly #btn-favorites-sort,
-      html.ps-readonly #preview-sort, html.ps-readonly #preview-classify,
-      html.ps-readonly #preview-favorite, html.ps-readonly #preview-delete,
-      html.ps-readonly .preview-actions, html.ps-readonly #view-sort,
-      html.ps-readonly #view-trash,
-      html.ps-readonly .cat-card[data-kind="add"], html.ps-readonly .cat-card[data-kind="trash"],
-      html.ps-readonly #photo-ctx-menu, html.ps-readonly #ctx-menu,
-      html.ps-readonly #sub-ctx-menu, html.ps-readonly #feed-modal,
-      html.ps-readonly #hotkey-modal, html.ps-readonly #prompt-modal,
-      html.ps-readonly #choice-modal, html.ps-readonly #classify-modal,
-      html.ps-readonly #trash-retention, html.ps-readonly #trash-restore,
-      html.ps-readonly #trash-empty-btn,
-      html.ps-readonly #mobile-action-bar button[data-action="classify"],
-      html.ps-readonly #mobile-action-bar button[data-action="favorite"],
-      html.ps-readonly #mobile-action-bar button[data-action="undo"] { display:none !important; }
+      html.ps-readonly:not(.mobile-ui) .actions-pill,
+      html.ps-readonly:not(.mobile-ui) #btn-feed, html.ps-readonly:not(.mobile-ui) #btn-refresh,
+      html.ps-readonly:not(.mobile-ui) #hero-pick, html.ps-readonly:not(.mobile-ui) #hero-feed,
+      html.ps-readonly:not(.mobile-ui) #hero-start-classify, html.ps-readonly:not(.mobile-ui) #hero-manual,
+      html.ps-readonly:not(.mobile-ui) #btn-start-classify, html.ps-readonly:not(.mobile-ui) #btn-add-category,
+      html.ps-readonly:not(.mobile-ui) #btn-multiselect, html.ps-readonly:not(.mobile-ui) #btn-select-all,
+      html.ps-readonly:not(.mobile-ui) #btn-delete-selected, html.ps-readonly:not(.mobile-ui) #btn-classify-selected,
+      html.ps-readonly:not(.mobile-ui) #btn-favorite-selected, html.ps-readonly:not(.mobile-ui) #btn-settings,
+      html.ps-readonly:not(.mobile-ui) #btn-hotkey-settings, html.ps-readonly:not(.mobile-ui) #btn-add-subalbum,
+      html.ps-readonly:not(.mobile-ui) #btn-browse-sort, html.ps-readonly:not(.mobile-ui) #btn-unclassified-sort,
+      html.ps-readonly:not(.mobile-ui) #btn-favorites-sort,
+      html.ps-readonly:not(.mobile-ui) #preview-sort, html.ps-readonly:not(.mobile-ui) #preview-classify,
+      html.ps-readonly:not(.mobile-ui) #preview-favorite, html.ps-readonly:not(.mobile-ui) #preview-delete,
+      html.ps-readonly:not(.mobile-ui) .preview-actions, html.ps-readonly:not(.mobile-ui) #view-sort,
+      html.ps-readonly:not(.mobile-ui) #view-trash,
+      html.ps-readonly:not(.mobile-ui) .cat-card[data-kind="add"], html.ps-readonly:not(.mobile-ui) .cat-card[data-kind="trash"],
+      html.ps-readonly:not(.mobile-ui) #photo-ctx-menu, html.ps-readonly:not(.mobile-ui) #ctx-menu,
+      html.ps-readonly:not(.mobile-ui) #sub-ctx-menu, html.ps-readonly:not(.mobile-ui) #feed-modal,
+      html.ps-readonly:not(.mobile-ui) #hotkey-modal, html.ps-readonly:not(.mobile-ui) #hotkey-bind-modal, html.ps-readonly:not(.mobile-ui) #prompt-modal,
+      html.ps-readonly:not(.mobile-ui) #choice-modal, html.ps-readonly:not(.mobile-ui) #classify-modal,
+      html.ps-readonly:not(.mobile-ui) #trash-retention, html.ps-readonly:not(.mobile-ui) #trash-restore,
+      html.ps-readonly:not(.mobile-ui) #trash-empty-btn,
+      html.ps-readonly:not(.mobile-ui) #mobile-action-bar button[data-action="classify"],
+      html.ps-readonly:not(.mobile-ui) #mobile-action-bar button[data-action="favorite"],
+      html.ps-readonly:not(.mobile-ui) #mobile-action-bar button[data-action="undo"] { display:none !important; }
     `;
     const style = document.createElement('style');
     style.id = 'p2p-readonly-style';
@@ -487,22 +949,22 @@
     const inst = current;
     const kind = directKindOf(inst);
     const directText = kind === 'ipv6' ? 'IPv6 直连' : '局域网直连';
-    if (!inst) return { state: 'connecting', kind, mode: 'bad', text: '正在连接电脑…' };
+    if (!inst) return { state: 'connecting', kind, mode: 'bad', text: '● 连接中' };
     if (inst.connected && inst.mode === 'direct') {
       if (inst.authOk) return { state: 'direct', kind, mode: 'ok', text: directText };
-      return { state: 'auth_needed', kind, mode: 'bad', text: '需要连接密码解锁' };
+      return { state: 'auth_needed', kind, mode: 'bad', text: '需要 PIN 解锁' };
     }
     if (inst.connected && inst.mode === 'native') {
       if (inst.authOk) return { state: 'native', kind: 'native', mode: 'ok', text: '⚡ 原生加密直连' };
-      return { state: 'auth_needed', kind: 'native', mode: 'bad', text: '需要连接密码解锁' };
+      return { state: 'auth_needed', kind: 'native', mode: 'bad', text: '需要 PIN 解锁' };
     }
     if (inst.connected && inst.mode === 'relay') {
       if (inst.authOk) return { state: 'p2p', kind: 'p2p', mode: 'ok', text: '中转加速' };
-      return { state: 'auth_needed', kind: 'p2p', mode: 'bad', text: '需要连接密码解锁' };
+      return { state: 'auth_needed', kind: 'p2p', mode: 'bad', text: '需要 PIN 解锁' };
     }
     if (inst.connected && inst.mode === 'p2p') {
       if (inst.authOk) return { state: 'p2p', kind: 'p2p', mode: 'ok', text: 'P2P 直连' };
-      return { state: 'auth_needed', kind: 'p2p', mode: 'bad', text: '需要连接密码解锁' };
+      return { state: 'auth_needed', kind: 'p2p', mode: 'bad', text: '需要 PIN 解锁' };
     }
     if (inst.failedReason === 'pair_code') {
       return { state: 'failed', kind, mode: 'bad', text: '配对码失效，请重新输入' };
@@ -510,7 +972,7 @@
     if (inst._reconnecting) return { state: 'reconnecting', kind, mode: 'bad', text: '网络切换，正在重新连接…' };
     if (inst.retrying) return { state: 'retrying', kind, mode: 'bad', text: '网络不通，正在重试…' };
     if (inst.connectFailed) return { state: 'failed', kind, mode: 'bad', text: '连接失败：' + (inst.lastError || '请稍后重试') };
-    return { state: 'connecting', kind, mode: 'bad', text: '正在连接电脑…' };
+    return { state: 'connecting', kind, mode: 'bad', text: '● 连接中' };
   }
 
   function dispatchConnectionEvent() {
@@ -524,8 +986,8 @@
     if (status === 'reconnecting') return '🔄 网络切换，正在重新连接…';
     if (status === 'retrying') return '🔄 网络不通，正在重试…';
     if (status === 'auth_needed') {
-      if (mode === 'native') return '⚡ 原生加密直连 · 需要连接密码';
-      return mode === 'direct' ? '📶 直连 · 需要连接密码' : '🔒 P2P 安全直连 · 需要连接密码';
+      if (mode === 'native') return '⚡ 原生加密直连 · 需要 PIN';
+      return mode === 'direct' ? '📶 直连 · 需要 PIN' : '🔒 P2P 安全直连 · 需要 PIN';
     }
     if (status === 'failed') return '⚠️ 连接失败';
     if (mode === 'native') return '⚡ 原生加密直连 · 浏览/下载/删除';
@@ -537,6 +999,14 @@
     return '🔒 P2P 安全直连 · 浏览/下载/删除';
   }
 
+  function isMobileDocument() {
+    try {
+      if (document.documentElement.classList.contains('mobile-ui')) return true;
+      if (document.body && document.body.classList.contains('mobile-ui')) return true;
+      return !!(window.matchMedia && window.matchMedia('(max-width: 767px)').matches);
+    } catch (_) { return false; }
+  }
+
   function setBadgeState(mode, status) {
     const el = ensureBadge();
     if (!el) return;
@@ -544,11 +1014,17 @@
     const titlePrefix = mode === 'direct' ? '直连：'
       : (mode === 'native' ? '原生加密直连（AES-256-GCM 端到端加密）：' : 'P2P 安全直连：');
     el.title = titlePrefix
-      + '可浏览、下载原图/视频、删除到回收站；分类修改/收藏修改/清空回收站/撤回/重命名/投喂/设置保存已禁用';
+      + '手机端已鉴权白名单：可浏览、下载原图/视频、分类/批量分类、收藏（复制到收藏夹）、移入回收站、撤回、新建分类与快捷按钮绑定；清空回收站/重命名/投喂/设置保存需在电脑端操作';
   }
 
   function ensureBadge() {
     if (!document.body) return null;
+    if (isMobileDocument()) {
+      // 手机端不再创建/显示常驻连接浮条：连接状态收进顶栏状态胶囊与连接 sheet
+      const existing = document.getElementById('p2p-readonly-badge');
+      if (existing) existing.style.display = 'none';
+      return null;
+    }
     let el = document.getElementById('p2p-readonly-badge');
     if (!el) {
       el = document.createElement('div');
@@ -559,7 +1035,7 @@
       document.body.appendChild(el);
     }
     if (!el.textContent) el.textContent = badgeTextFor(readonlyKind === 'p2p' ? 'p2p' : 'direct', 'ready');
-    el.title = '安全直连：可浏览、下载原图/视频、删除到回收站；分类修改/收藏修改/清空回收站/撤回/重命名/投喂/设置保存已禁用';
+    el.title = '安全直连：手机端已鉴权白名单可浏览、下载原图/视频、分类/批量分类、收藏（复制到收藏夹）、移入回收站、撤回、新建分类与快捷按钮绑定；清空回收站/重命名/投喂/设置保存需在电脑端操作';
     return el;
   }
 
@@ -567,23 +1043,23 @@
     if (guardsInstalled) return;
     guardsInstalled = true;
     window.addEventListener('contextmenu', (e) => {
-      if (!readonly) return;
+      if (!readonly || isMobileWhitelistContext()) return;
       e.preventDefault();
       e.stopImmediatePropagation();
     }, true);
     // 只读模式禁止把文件拖进页面触发投喂上传
     window.addEventListener('dragover', (e) => {
-      if (!readonly) return;
+      if (!readonly || isMobileWhitelistContext()) return;
       e.preventDefault();
       e.stopImmediatePropagation();
     }, true);
     window.addEventListener('drop', (e) => {
-      if (!readonly) return;
+      if (!readonly || isMobileWhitelistContext()) return;
       e.preventDefault();
       e.stopImmediatePropagation();
     }, true);
     window.addEventListener('keydown', (e) => {
-      if (!readonly) return;
+      if (!readonly || isMobileWhitelistContext()) return;
       const target = e.target;
       const tag = (target && target.tagName) || '';
       if (['INPUT', 'TEXTAREA', 'SELECT'].includes(tag) || (target && target.isContentEditable)) return;
@@ -603,7 +1079,7 @@
       '.cat-card[data-kind="trash"]', '#trash-restore', '#trash-empty-btn',
     ].join(',');
     window.addEventListener('click', (e) => {
-      if (!readonly) return;
+      if (!readonly || isMobileWhitelistContext()) return;
       if (e.target instanceof Element && e.target.closest(writeSelector)) {
         e.preventDefault();
         e.stopImmediatePropagation();
@@ -629,7 +1105,7 @@
   class P2PClientInstance {
     constructor(opts = {}) {
       this.bridgeUrl = normalizeBridge(opts.bridgeUrl || query.get('bridge') || '');
-      this.code = String(opts.code || query.get('code') || '').trim().toUpperCase();
+      this.code = normalizePairCode(opts.code || query.get('code') || '');
       this.clientId = String(opts.clientId || '').trim() || ('c-' + randomHex(8));
       this.forceP2P = opts.forceP2P === true;
       this.allowDirect = opts.allowDirect !== false;
@@ -673,7 +1149,6 @@
       this._connectResult = null;
       this._reconnecting = null;
       this._initialPin = '';
-      this.rememberPin = opts.rememberPin === undefined ? rememberFlagFor(this.code) : !!opts.rememberPin;
       this._authGate = null;
       this._authOutcome = null;
       this.stats = { requests: 0, chunks: 0, bytesReceived: 0, bytesSent: 0, cancels: 0 };
@@ -782,7 +1257,7 @@
       this.connected = false;
       this.lastError = reason || 'p2p_closed';
       this._stopPolling();
-      if (this.mode === 'native' && reason !== 'client_closed') {
+      if (this.mode === 'native') {
         try {
           const nb = nativeTunnelBridge();
           if (nb && typeof nb.nativeTunnelClose === 'function') nb.nativeTunnelClose();
@@ -808,8 +1283,7 @@
       }
       this._notifyState({ type: 'closed', reason: this.lastError });
       // P2P 通道意外断开（网络切换/对端关闭）：自动重新走一遍选路重连，不再靠调用方触发
-      if (this.autoReconnect && !this._reconnecting && reason !== 'client_closed'
-          && !window.__psLoggedOut) {
+      if (this.autoReconnect && !this._reconnecting && reason !== 'client_closed') {
         setTimeout(() => {
           if (!this._closed || this._reconnecting) return;
           try { this.reconnect(); } catch (_) {}
@@ -827,8 +1301,9 @@
         const ctrl = new AbortController();
         const timer = setTimeout(() => { timedOut = true; try { ctrl.abort(); } catch (_) {} }, 12000);
         try {
-          res = await bridgeFetch(this,
-            `${this.bridgeUrl}/bridge/resolve?code=${encodeURIComponent(this.code)}`,
+          res = await bridgeFetch(
+            this.bridgeUrl,
+            `/bridge/resolve?code=${encodeURIComponent(this.code)}`,
             { cache: 'no-store', credentials: 'omit', signal: ctrl.signal });
         } finally {
           clearTimeout(timer);
@@ -866,7 +1341,7 @@
         const timer = setTimeout(() => { try { ctrl.abort(); } catch (_) {} }, 6000);
         let res;
         try {
-          res = await bridgeFetch(this, `${this.bridgeUrl}/bridge/signal`, {
+          res = await bridgeFetch(this.bridgeUrl, '/bridge/signal', {
             method: 'POST',
             cache: 'no-store',
             credentials: 'omit',
@@ -898,7 +1373,7 @@
       const id = Number(upTo) || 0;
       if (id <= 0 || !this.bridgeUrl || !this.code || !this.clientId) return;
       try {
-        bridgeFetch(this, `${this.bridgeUrl}/bridge/signal/ack`, {
+        bridgeFetch(this.bridgeUrl, '/bridge/signal/ack', {
           method: 'POST',
           cache: 'no-store',
           credentials: 'omit',
@@ -916,9 +1391,9 @@
       // 5s 强制超时：蜂窝网络瞬断时 WebView 的 fetch 可能挂死占住每源 6 条连接，导致后面 resolve/signal 全部排队卡死
       const timer = setTimeout(() => { try { ctrl.abort(); } catch (_) {} }, 5000);
       try {
-        const url = `${this.bridgeUrl}/bridge/signal?code=${encodeURIComponent(this.code)}` +
+        const url = `/bridge/signal?code=${encodeURIComponent(this.code)}` +
           `&role=client&client_id=${encodeURIComponent(this.clientId)}&after=${this._signalCursor}`;
-        const res = await bridgeFetch(this, url, { cache: 'no-store', credentials: 'omit', signal: ctrl.signal });
+        const res = await bridgeFetch(this.bridgeUrl, url, { cache: 'no-store', credentials: 'omit', signal: ctrl.signal });
         let data = null;
         try { data = await res.json(); } catch (_) { data = null; }
         if (!res.ok || !data || !data.ok) return;
@@ -945,7 +1420,8 @@
 
     _startPolling() {
       if (this._pollTimer) return;
-      this._pollTimer = setInterval(() => { this._pollOnce(); }, 250);
+      const interval = isBeaconBridgeUrl(this.bridgeUrl) ? 650 : 250;
+      this._pollTimer = setInterval(() => { this._pollOnce(); }, interval);
       this._pollOnce();
     }
 
@@ -989,9 +1465,9 @@
       const ctrl = new AbortController();
       const timer = setTimeout(() => { try { ctrl.abort(); } catch (_) {} }, 5000);
       try {
-        const url = `${this.bridgeUrl}/bridge/signal?code=${encodeURIComponent(this.code)}` +
+        const url = `/bridge/signal?code=${encodeURIComponent(this.code)}` +
           `&role=client&client_id=${encodeURIComponent(this.clientId)}&after=999999999`;
-        const res = await bridgeFetch(this, url, { cache: 'no-store', credentials: 'omit', signal: ctrl.signal });
+        const res = await bridgeFetch(this.bridgeUrl, url, { cache: 'no-store', credentials: 'omit', signal: ctrl.signal });
         let data = null;
         try { data = await res.json(); } catch (_) { data = null; }
         if (res.ok && data && data.ok) {
@@ -1130,7 +1606,7 @@
         if (this._initialPin) {
           const outcome = this.authenticate(this._initialPin).then((result) => {
             if (result.ok) return result;
-            const err = new Error(result.error || '连接密码不正确');
+            const err = new Error(result.error || 'PIN 不正确');
             err.authFailed = true;
             err.status = result.status;
             err.remaining = result.remaining;
@@ -1343,7 +1819,7 @@
         if (this._initialPin) {
           const outcome = this.authenticate(this._initialPin).then((result) => {
             if (result.ok) return result;
-            const err = new Error(result.error || '连接密码不正确');
+            const err = new Error(result.error || 'PIN 不正确');
             err.authFailed = true;
             err.status = result.status;
             err.remaining = result.remaining;
@@ -1353,7 +1829,7 @@
             throw err;
           });
           this._authOutcome = outcome;
-          // gate 永远在首次连接密码尝试结束后才放行请求（失败也放行，让宿主返回 401 触发解锁弹层）
+          // gate 永远在首次 PIN 尝试结束后才放行请求（失败也放行，让宿主返回 401 触发解锁弹层）
           this._authGate = outcome.then(() => null, () => null);
         } else {
           this._authGate = Promise.resolve(null);
@@ -1420,7 +1896,7 @@
                 continue;
               }
             }
-            // 无 HTTP 状态码且非 连接密码校验失败的错误（P2P 建连超时/信令失败/WebRTC 异常）也按可重试处理
+            // 无 HTTP 状态码且非 PIN 校验失败的错误（P2P 建连超时/信令失败/WebRTC 异常）也按可重试处理
             const retryable = !!(err && (err.network || err.retryable
               || (!err.status && !err.authFailed)));
             if (!retryNetwork || !retryable || this._closed) throw err;
@@ -1568,7 +2044,7 @@
           if (this._initialPin) {
             const result = await this.authenticateDirect(this._initialPin);
             if (!result.ok) {
-              const err = new Error(result.error || '连接密码不正确');
+              const err = new Error(result.error || 'PIN 不正确');
               err.authFailed = true;
               err.status = result.status;
               err.remaining = result.remaining;
@@ -1596,7 +2072,7 @@
       // 第 3 级：原 WebRTC P2P / TURN 兜底（原生 UDP 超时/打洞失败时自动落回这里）。
       // 地址交换直连：局域网 IPv4 → 全局 IPv6（上面 probeDirectCandidates）→ WebRTC P2P（搭桥只交换
       // 地址与信令，不中转任何数据）。
-      // NAT 穿透顺序（学 Peergine/梵想）：第 1 轮只带 IPv4 候选走 STUN 反射地址 UDP 打洞；
+      // NAT 穿透顺序（学 Peergine/公开方案）：第 1 轮只带 IPv4 候选走 STUN 反射地址 UDP 打洞；
       // 打洞失败下一轮放开全部候选（含 IPv6 host 直连）；成功后重置计数，下次重连仍从 IPv4 打洞开始。
       this._natAttempt = (this._natAttempt || 0) + 1;
       this._icePolicy = (this._natAttempt % 2 === 1) ? 'ipv4' : 'all';
@@ -1645,7 +2121,7 @@
           this.authError = err;
           this._notifyState({ type: 'auth_failed', mode: 'native', error: err });
           // 关键：放行正在排队 waitOpen 的 /api/state 等请求，让其走到 _nativeRequest 拿到
-          // 401 auth_required，mobile.js fetch 包装据此立刻弹出连接密码解锁层。
+          // 401 auth_required，mobile.js fetch 包装据此立刻弹出 PIN 解锁层。
           this._resolveOpen();
           throw err;
         }
@@ -1682,14 +2158,14 @@
       this.authOk = true;
       this.authError = null;
       this.failedReason = '';
-      if (pin) { try { storePin(this.bridgeUrl, this.code, String(pin), this.rememberPin); } catch (_) {} }
+      if (pin) { try { storePin(this.bridgeUrl, this.code, String(pin)); } catch (_) {} }
       this._resolveOpen();
       this._notifyState({ type: 'connected', mode: 'native', authOk: true });
       return { mode: 'native', url: this.nativeProxyBase, inPlace: false, client: this, authOk: true };
     }
 
     async _authenticateNative(pin) {
-      const text = String(pin == null ? '' : pin).trim().slice(0, 64);
+      const text = String(pin == null ? '' : pin).replace(/\D/g, '').slice(0, 6);
       const bridge = nativeTunnelBridge();
       if (!bridge) {
         return { ok: false, status: 503, error: '原生 UDP 隧道不可用', remaining: 0 };
@@ -1714,7 +2190,7 @@
         this.authError = null;
         this.failedReason = '';
         this._initialPin = text;
-        try { storePin(this.bridgeUrl, this.code, text, this.rememberPin); } catch (_) {}
+        try { storePin(this.bridgeUrl, this.code, text); } catch (_) {}
         this._resolveOpen();
         this._notifyState({ type: 'auth_ok', mode: 'native' });
         return { ok: true, status: 200, error: '', remaining: 0, retry_after: 0,
@@ -1730,7 +2206,7 @@
           return {
             ok: false,
             status: Number(err.status) || 401,
-            error: err.message || '连接密码不正确',
+            error: err.message || 'PIN 不正确',
             remaining: Number(err.remaining) || 0,
             retry_after: Number(err.retry_after) || 0,
           };
@@ -1771,7 +2247,7 @@
       if (!this.authOk) {
         return jsonResponse({
           ok: false, error: 'auth_required', auth_required: true,
-          message: '需要输入 连接密码 解锁',
+          message: '需要输入 6 位 PIN 解锁',
         }, 401);
       }
       if (!this.nativeProxyBase) throw new Error('原生代理地址未就绪');
@@ -1883,7 +2359,7 @@
         this.directToken = String(data.token);
         this.authOk = true;
         this.authError = null;
-        storePin(this.bridgeUrl, this.code, String(pin == null ? '' : pin), this.rememberPin);
+        storePin(this.bridgeUrl, this.code, String(pin == null ? '' : pin));
         this._notifyState({ type: 'auth_ok', mode: 'direct' });
         return { ok: true, status: 200, error: '', remaining: 0, retry_after: 0,
           token: this.directToken };
@@ -1891,7 +2367,7 @@
       this.authOk = false;
       this.directToken = '';
       const status = Number(res.status) || 401;
-      const msg = (data && data.error) || ('连接密码校验失败（HTTP ' + status + '）');
+      const msg = (data && data.error) || ('PIN 校验失败（HTTP ' + status + '）');
       const err = new Error(msg);
       err.status = status;
       err.remaining = Number(data && data.remaining) || 0;
@@ -1921,7 +2397,7 @@
         return new Promise((resolve) => {
           const timer = setTimeout(() => {
             this._authWaiters.delete(aid);
-            resolve({ ok: false, status: 408, error: '连接密码校验超时', remaining: 0 });
+            resolve({ ok: false, status: 408, error: 'PIN 校验超时', remaining: 0 });
           }, 8000);
           const finish = (msg) => {
             clearTimeout(timer);
@@ -1930,10 +2406,10 @@
             if (ok) {
               this.authOk = true;
               this.authError = null;
-              storePin(this.bridgeUrl, this.code, String(pin == null ? '' : pin), this.rememberPin);
+              storePin(this.bridgeUrl, this.code, String(pin == null ? '' : pin));
             } else {
               this.authOk = false;
-              const err = new Error(msg.error || '连接密码不正确');
+              const err = new Error(msg.error || 'PIN 不正确');
               err.status = Number(msg.status) || 401;
               err.remaining = Number(msg.remaining) || 0;
               this.authError = err;
@@ -2309,7 +2785,7 @@
       if (!this.authOk || !this.directToken) {
         return jsonResponse({
           ok: false, error: 'auth_required', auth_required: true,
-          message: '需要输入 连接密码 解锁',
+          message: '需要输入 6 位 PIN 解锁',
         }, 401);
       }
       if (!this.directBase) throw new Error('直连地址未就绪');
@@ -2490,7 +2966,7 @@
       if (readonly && !current) {
         if (method === 'GET' || method === 'HEAD') return nativeFetch(input, opts);
         if (method === 'POST' && (u.pathname === '/api/lan/auth'
-            || u.pathname === '/api/trash')) return nativeFetch(input, opts);
+            || DIRECT_ALLOWED_WRITES.has(u.pathname))) return nativeFetch(input, opts);
         if (method === 'POST' && u.pathname === '/api/page/ping') {
           return Promise.resolve(jsonResponse({ ok: true, readonly: true, t: Date.now() / 1000 }, 200));
         }
@@ -2516,13 +2992,13 @@
             }, 200);
           }
           const body = {
-            ok: false, error: result.error || '连接密码不正确',
+            ok: false, error: result.error || 'PIN 不正确',
             remaining: result.remaining || 0, auth_required: true,
           };
           if (result.retry_after) body.retry_after = result.retry_after;
           return jsonResponse(body, result.status || 401);
         }).catch((err) => jsonResponse({
-          ok: false, error: '连接密码校验失败：' + (err && err.message ? err.message : err),
+          ok: false, error: 'PIN 校验失败：' + (err && err.message ? err.message : err),
         }, 503));
       }
       // 普通 API（state/browse/timeline/…）都是小 JSON 且是渲染的关键路径 → high 优先级（最多 6 并发，
@@ -3244,13 +3720,14 @@
     } else {
       setBadgeState('direct', 'connecting');
     }
+    try { dispatchConnectionEvent(); } catch (_) {}
   }
 
   function handleInvalidPairCode(inst) {
     // 配对码失效 / 房间不存在：提示重新登记，但保留已填的搭桥地址/配对码/PIN 输入框方便一键重连
     // （不再清空手机记住的旧码与 PIN；entry 页会把三项输入框都原样填好）。
     const bridgeUrl = normalizeBridge(inst.bridgeUrl || query.get('bridge') || '');
-    const code = String(inst.code || query.get('code') || '').trim().toUpperCase();
+    const code = normalizePairCode(inst.code || query.get('code') || '');
     if (!inAndroidApp()) return false;
     try { sessionStorage.setItem('ps_apk_autoconnect_off', '1'); } catch (_) {}
     const target = 'entry.html?reason=pair_code'
@@ -3269,7 +3746,7 @@
     if (pathName === '/connect' || pathName === '/connect/' || pathName.endsWith('/connect.html')) return;
     const wantP2P = query.get('p2p') === '1' || query.get('mode') === 'p2p';
     const bridgeUrl = normalizeBridge(query.get('bridge') || '');
-    const code = String(query.get('code') || '').trim().toUpperCase();
+    const code = normalizePairCode(query.get('code') || '');
     const hasBridgeParams = !!(bridgeUrl && code);
     const wantConnect = wantP2P || hasBridgeParams;
     const wantReadonly = query.get('readonly') === '1' || wantConnect;
@@ -3318,7 +3795,6 @@
 
   // 原生加密直连断网/切网/失活监听：离线、上线或原生层状态回调失败时自动重走 3 级选路
   function triggerNativeReconnect(reason) {
-    if (window.__psLoggedOut) return;
     const inst = current;
     if (!inst || !inst.autoReconnect || inst._reconnecting) return;
     if (inst.mode !== 'native' || !inst.connected) return;
@@ -3343,121 +3819,19 @@
     };
   }
 
-  // 退出连接：断开当前通道（原生隧道/WebRTC/直连）、清本次会话临时态（不动手机入口页保存的电脑档案与记住的密码），
-  // 带一次性 manual=1 回到入口页（APK）或连接页（浏览器）并暂停本次自动登录，防自动登录回弹。
-  async function logoutConnection(options = {}) {
-    const opts = options || {};
-    const inst = current;
-    const code = String((inst && inst.code) || query.get('code') || '').trim().toUpperCase();
-    let lanToken = '';
-    try {
-      lanToken = localStorage.getItem('ps_lan_token') || sessionStorage.getItem('ps_lan_token')
-        || (inst && inst.directToken) || '';
-    } catch (_) {}
-    window.__psLoggedOut = true;
-    try { window.P2PClient.loggedOut = true; } catch (_) {}
-    try { if (inst) inst.autoReconnect = false; } catch (_) {}
-    if (inst) {
-      try { inst._stopPolling(); } catch (_) {}
-      try { inst._stopRelay(); } catch (_) {}
-      try { inst.close(); } catch (_) {}
-    }
-    // 原生隧道关闭：inst.close() 在 native 模式下已调用一次 nativeTunnelClose；
-    // 仅无实例或非 native 模式时兜底一次，避免重复多次调用。
-    if (!inst || inst.mode !== 'native') {
-      try {
-        const nb = (typeof nativeTunnelBridge === 'function' ? nativeTunnelBridge() : null)
-          || (window.PhotoSorterAndroid && typeof window.PhotoSorterAndroid.nativeTunnelClose === 'function'
-            ? window.PhotoSorterAndroid : null);
-        if (nb && typeof nb.nativeTunnelClose === 'function') nb.nativeTunnelClose();
-      } catch (_) {}
-    }
-    try { if (inst && inst.pc && inst.pc.signalingState !== 'closed') inst.pc.close(); } catch (_) {}
-    try { if (inst && inst.dc && inst.dc.readyState !== 'closed') inst.dc.close(); } catch (_) {}
-    current = null;
-    try { window.__p2pClient = null; window.P2PClient.current = null; } catch (_) {}
-    let isApk = false;
-    try {
-      isApk = inAndroidApp() || !!(window.PhotoSorterAndroid
-        && typeof window.PhotoSorterAndroid.nativeTunnelClose === 'function');
-    } catch (_) {}
-    // 浏览器 LAN 直连：跳转前先 POST /api/lan/logout（带 X-PhotoSorter 与当前 Bearer/Cookie，1.2s 超时）
-    // 让服务端下发 Max-Age=0 的 HttpOnly Cookie 并吊销旧 token；失败不阻塞退出跳转。
-    let logoutBase = null;
-    if (!isApk) logoutBase = '';
-    else if (inst && inst.directBase && (inst.directToken || lanToken)) {
-      logoutBase = String(inst.directBase).replace(/\/+$/, '');
-    }
-    if (logoutBase !== null) {
-      try {
-        const ctrl = new AbortController();
-        const timer = setTimeout(() => { try { ctrl.abort(); } catch (_) {} }, 1200);
-        const headers = { 'Content-Type': 'application/json', 'X-PhotoSorter': '1' };
-        if (lanToken) headers.Authorization = 'Bearer ' + lanToken;
-        await window.fetch(logoutBase + '/api/lan/logout', {
-          method: 'POST',
-          cache: 'no-store',
-          credentials: logoutBase ? 'omit' : 'same-origin',
-          headers,
-          body: '{}',
-          signal: ctrl.signal,
-        });
-        clearTimeout(timer);
-      } catch (_) {}
-    }
-    // 一次性手动退出标记：入口页本次暂停自动登录（消费后清除，下次全新打开 App 仍按自动登录开关）
-    try {
-      sessionStorage.setItem('ps_manual_logout', '1');
-      sessionStorage.removeItem('ps_apk_autoconnect_off');
-    } catch (_) {}
-    // 清除当前会话临时态与会话 token；绝不动 ps_apk_profiles_v1 / 记住的密码（持久存储）
-    try {
-      for (let i = sessionStorage.length - 1; i >= 0; i -= 1) {
-        const k = sessionStorage.key(i) || '';
-        if (k === 'ps_lan_token' || k === 'ps_apk_autoconnect_off'
-            || k.startsWith('ps_p2p_pin:') || k.startsWith('ps_p2p_remember:')) {
-          sessionStorage.removeItem(k);
-        }
-      }
-    } catch (_) {}
-    try { localStorage.removeItem('ps_lan_token'); } catch (_) {}
-    try {
-      const prefs = androidPrefs();
-      if (prefs && typeof prefs.setPref === 'function') prefs.setPref('ps_lan_token', '');
-    } catch (_) {}
-    // 停掉心跳/自动重连：app.js 监听该事件清理心跳定时器；重连入口也检查 __psLoggedOut
-    try {
-      window.dispatchEvent(new CustomEvent('ps-connection-logout', { detail: { code } }));
-    } catch (_) {}
-    if (opts.navigate === false) return { ok: true, code, serverLogout: logoutBase !== null };
-    let target = opts.target;
-    if (!target) {
-      if (isApk) {
-        try {
-          target = /\/assets\/index\.html$/.test(location.pathname) ? 'entry.html?manual=1' : '/assets/entry.html?manual=1';
-        } catch (_) { target = 'entry.html?manual=1'; }
-      } else {
-        target = '/connect?manual=1';
-      }
-    }
-    try { location.replace(target); } catch (_) { location.href = target; }
-    return { ok: true, code, target };
-  }
-
   window.P2PClient = {
     version: 1,
     current: null,
-    loggedOut: false,
     create: createClient,
-    logout: logoutConnection,
     connect: connectP2P,
     P2PClientInstance,
     enterReadonlyMode,
     isReadonly: () => readonly,
     readonlyKind: () => readonlyKind,
+    isMobileWhitelistContext,
     patchFetch,
     installMediaHooks,
-    storePin: (bridge, code, pin, remember) => storePin(bridge, code, pin, remember === undefined ? rememberFlagFor(code) : remember),
+    storePin,
     loadStoredPin,
     clearStoredPin,
     downloadMedia,
@@ -3471,6 +3845,9 @@
     candidateKind,
     candidateUrl,
     normalizeBridge,
+    normalizePairCode,
+    formatPairCode,
+    maskPairCode,
     connectionInfo,
     prefetchThumbs,
     connectionLabel: () => connectionInfo(),

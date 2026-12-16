@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-r"""PC 端原生加密 UDP 穿透通道（udp_tunnel.py）测试。
+r"""Item 90 Part 1 测试：PC 端原生加密 UDP 穿透通道（udp_tunnel.py）。
 
 
 覆盖：
@@ -8,7 +8,7 @@ r"""PC 端原生加密 UDP 穿透通道（udp_tunnel.py）测试。
   2. STUN RFC 5389 报文编解码 + 本地假 STUN 服务器真实 UDP 探测 + 端口预测 +1..+12；
   3. 帧编解码 / MAX_PAYLOAD 1200 / 防重放窗口（重复包、过旧包拒绝、失败不污染窗口）；
   4. 真实 UDP 回环端到端：信令（bridge_server udp_offer/udp_answer/udp_ice）→ 打洞 →
-     连接密码鉴权 → 只读白名单（写路由 403 readonly_mode、仅 POST /api/trash、Range 206）；
+     PIN 鉴权 → 只读白名单（写路由 403 readonly_mode、仅 POST /api/trash、Range 206）；
   5. 5% 随机丢包 + 乱序 + 重复包代理下，2MB 媒体数据 + 4 路缩略图 + 并发 cancel：
      字节 SHA-256 100% 一致、有重传、防重放丢弃 > 0、发送窗口不缩死、无死锁无泄漏；
   6. PIN 错误限流（复用 LanAccess.authenticate：401 remaining 递减 → 429 retry_after →
@@ -282,16 +282,7 @@ class HkdfEcdhTests(unittest.TestCase):
         self.assertEqual(good["prefix_c2s"], bad["prefix_c2s"])
         self.assertEqual(good["prefix_s2c"], bad["prefix_s2c"])
         with self.assertRaises(ValueError):
-            udp_tunnel.derive_udp_session_keys(z, "123", hn, cn)
-        with self.assertRaises(ValueError):
-            udp_tunnel.derive_udp_session_keys(z, "bad pin", hn, cn)
-        # 4-64 位可见字符（含符号）自定义连接密码：流量密钥变化、PUNCH 密钥不变
-        custom = udp_tunnel.derive_udp_session_keys(z, "MyCustom#123", hn, cn)
-        self.assertNotEqual(custom["k_c2s"], good["k_c2s"])
-        self.assertNotEqual(custom["k_s2c"], good["k_s2c"])
-        self.assertEqual(custom["k_punch_c2s"], good["k_punch_c2s"])
-        self.assertEqual(udp_tunnel._pin_bytes("MyCustom#123"), b"MyCustom#123")
-        self.assertEqual(udp_tunnel._pin_bytes("123456"), b"123456")
+            udp_tunnel.derive_udp_session_keys(z, "12345", hn, cn)
         with self.assertRaises(ValueError):
             udp_tunnel.derive_udp_session_keys(z[:31], "123456", hn, cn)
         with self.assertRaises(ValueError):
@@ -1069,6 +1060,114 @@ class TunnelBasicTests(unittest.TestCase):
                    timeout=2.0, desc="宿主 KEEPALIVE")
         self.assertTrue(client.status_payload()["connected"])
 
+    def test_authenticated_write_allowlist_and_high_risk_matrix(self):
+        """原生 UDP 通道：已鉴权放行手机整理白名单写接口，高危操作仍 403 readonly_mode。"""
+        env = self.env
+        # 未通过 PIN 鉴权：401 且不转发上游
+        bad = env.make_client(pin="000000", client_id="c-write-bad")
+        with self.assertRaises(udp_tunnel.PinAuthError) as ctx:
+            bad.connect(timeout=6.0)
+        self.assertEqual(ctx.exception.status, 401)
+        self.assertEqual(env.upstream.httpd.requests_log, [])
+
+        client = env.make_client(client_id="c-writes")
+        status = client.connect()
+        self.assertTrue(status["connected"])
+        self.assertTrue(status["authed"])
+
+        def posts():
+            return [item for item in env.upstream.httpd.requests_log if item[0] == "POST"]
+
+        # 已鉴权白名单写接口全部放行并转发到上游
+        resp = client.request("POST", "/api/trash", body=json.dumps({"ids": ["a.jpg"]}))
+        self.assertEqual(resp.status, 200, resp.body[:200])
+        self.assertEqual(resp.json()["trashed"], ["a.jpg"])
+        self.assertEqual(resp.json()["origin"], "http://127.0.0.1:%d" % env.upstream.port)
+        self.assertEqual(resp.json()["x_photo"], "1")
+        for path, payload in (
+                ("/api/favorite", {"ids": ["x"]}),
+                ("/api/categories/add", {"name": "人物", "hotkey": "1"}),
+                ("/api/classify", {"id": "x", "hotkey": "1"}),
+                ("/api/classify/batch", {"ids": ["x"], "hotkey": "1"}),
+                ("/api/classify-batch", {"ids": ["x"], "hotkey": "1"}),
+                ("/api/mobile/quick-buttons",
+                 {"mobile_quick_buttons": [{"target": "人物", "label": "人物"}]})):
+            resp = client.request("POST", path, body=json.dumps(payload))
+            self.assertEqual(resp.status, 200, (path, resp.body[:200]))
+            self.assertTrue(resp.json()["ok"], path)
+        # /api/undo 允许空请求体
+        resp = client.request("POST", "/api/undo", body="")
+        self.assertEqual(resp.status, 200, resp.body[:200])
+        forwarded = [(item[1], item[2].get("x-photosorter"), item[2].get("origin"))
+                     for item in posts()]
+        self.assertEqual([p for p, _x, _o in forwarded],
+                         ["/api/trash", "/api/favorite", "/api/categories/add",
+                          "/api/classify", "/api/classify/batch", "/api/classify-batch",
+                          "/api/mobile/quick-buttons", "/api/undo"])
+        for path, x_photo, origin in forwarded:
+            self.assertEqual(x_photo, "1", path)
+            self.assertEqual(origin, "http://127.0.0.1:%d" % env.upstream.port, path)
+
+        # Item 116 P2：带 query 的 /api/feed/upload 按二进制上传转发（>256KB 走 32MB 上限，不误判 JSON）
+        upload_path = ("/api/feed/upload?name=big.png&target=%E6%9C%AA%E5%88%86%E7%B1%BB&refresh=1")
+        big_upload = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 1200
+        self.assertGreater(len(big_upload), 256 * 1024)
+        resp = client.request("POST", upload_path, headers={
+            "X-PS-Filename": "big.png", "X-PS-Source": "%E7%9B%B8%E6%9C%BA",
+        }, body=big_upload)
+        self.assertEqual(resp.status, 200, resp.body[:200])
+        up_last = posts()[-1]
+        self.assertEqual(up_last[1], upload_path)
+        self.assertEqual(up_last[2].get("x-photosorter"), "1")
+        self.assertEqual(up_last[2].get("x-ps-filename"), "big.png")
+        self.assertEqual(up_last[2].get("content-type"), "application/octet-stream")
+
+        # 白名单 POST 的非法请求体：400 且不转发上游
+        before = len(posts())
+        for path, body in (
+                ("/api/classify", ""),
+                ("/api/classify", "not-json"),
+                ("/api/classify", "[]"),
+                ("/api/categories/add", ""),
+                ("/api/classify-batch", ""),
+                ("/api/mobile/quick-buttons", "not-json")):
+            resp = client.request("POST", path, body=body)
+            self.assertEqual(resp.status, 400, (path, body, resp.body[:120]))
+            self.assertEqual(resp.json()["error"], "bad_request", (path, body))
+        self.assertEqual(len(posts()), before)
+
+        # 高危操作矩阵：已鉴权也 403 readonly_mode 且不转发上游
+        before_all = len(env.upstream.httpd.requests_log)
+        high_risk = (
+            ("/api/trash/empty", {"confirm": True}),
+            ("/api/trash/restore", {"ids": ["x"]}),
+            ("/api/trash/cleanup", {"confirm": True}),
+            ("/api/settings", {"retention_days": 1}),
+            ("/api/library", {"path": "C:/"}),
+            ("/api/category/delete", {"slot": "1"}),
+            ("/api/category/rename", {"slot": "1", "name": "改"}),
+            ("/api/category/add", {"name": "私加"}),
+            ("/api/categories", {"categories": []}),
+            ("/api/dir/delete", {"rel": "人物"}),
+            ("/api/dir/classify", {"rels": ["人物"], "target": "人物"}),
+            ("/api/feed", {"paths": ["C:/x"]}),
+            ("/api/shortcuts", {}),
+            ("/api/subalbum/add", {"parent": "人物", "name": "子"}),
+            ("/api/slot/remove", {"slot": "1"}),
+            ("/api/refresh", {}),
+            ("/api/p2p/auth", {"client_id": "x", "pin": "135790"}),
+            ("/api/p2p/proxy", {}),
+            ("/api/p2p/start", {"bridge_url": "http://127.0.0.1:9"}),
+            ("/api/p2p/reset-code", {}),
+        )
+        for path, payload in high_risk:
+            resp = client.request("POST", path, body=json.dumps(payload))
+            self.assertEqual(resp.status, 403, (path, resp.body[:200]))
+            data = resp.json()
+            self.assertFalse(data["ok"], path)
+            self.assertEqual(data["error"], "readonly_mode", path)
+        self.assertEqual(len(env.upstream.httpd.requests_log), before_all)
+
     def test_status_payload_keys_no_private_material(self):
         env = self.env
         keys = set(env.host.status_payload().keys())
@@ -1412,6 +1511,23 @@ class WiringTests(unittest.TestCase,):
             self.assertEqual(st, 413)
         finally:
             bridge.close()
+
+    def test_long_pair_code_hyphen_normalization_in_udp_host_and_client(self):
+        # Item 112：UDP 宿主/客户端对分块连字符长配对码统一规范化（去连字符转大写）
+        chunked = "K7M2P-QRSTV-WXYZ2-34567"
+        canonical = "K7M2PQRSTVWXYZ234567"
+        client = udp_tunnel.UdpTunnelClient(
+            "http://127.0.0.1:9", chunked, "135790", stun_servers=[],
+            local_candidates=list(LOOPBACK_V4))
+        self.assertEqual(client.code, canonical)
+        host = udp_tunnel.UdpTunnelHost(
+            1, pin="135790", bridge_url="http://127.0.0.1:9", code=chunked,
+            host_secret="s" * 32, stun_servers=[], local_candidates=list(LOOPBACK_V4),
+            log=lambda _m: None)
+        self.assertEqual(host._credentials()["code"], canonical)
+        host.configure_bridge(bridge_url="http://127.0.0.1:9", code=chunked,
+                              host_secret="s" * 32)
+        self.assertEqual(host._credentials()["code"], canonical)
 
     def test_p2p_host_wiring_exposes_udp_tunnel_and_no_private_key(self):
         old_env = os.environ.get("PHOTO_SORTER_UDP_STUN")

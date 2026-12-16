@@ -7,8 +7,8 @@
      （/api/state、/api/categories、/api/browse、/api/timeline、/api/unclassified、
       /api/favorites、/api/category、/api/targets、/api/thumb、/api/file、/api/health），
      所有 POST/PUT/DELETE/PATCH 与非白名单路径一律 403 readonly_mode；
-  2. P2PSessionManager：复用 lan_access.LanAccess 的连接密码校验与错误限流，
-     DataChannel 建连后未通过连接密码校验的请求一律 401 auth_required；
+  2. P2PSessionManager：复用 lan_access.LanAccess 的 6 位 PIN 校验与错误限流，
+     DataChannel 建连后未通过 PIN 校验的请求一律 401 auth_required；
   3. 分片协议编解码：控制帧 UTF-8 JSON，二进制帧 = 4 字节大端请求号 + ≤16KB 负载
      （上限 64KB），配合 WebRTC DataChannel 的 bufferedAmount 背压流式回传；
   4. P2PProxy：把手机端只读请求代理到本机 127.0.0.1 服务（含 Range 206 分片），
@@ -41,17 +41,19 @@ import urllib.request
 from pathlib import Path
 
 import lan_access
+import public_beacon
 
 CHUNK_SIZE = 16 * 1024                 # DataChannel 单帧负载 16 KB
 MAX_CHUNK_SIZE = 64 * 1024             # 协议硬上限 64 KB
 MAX_CONTROL_BYTES = 64 * 1024
 MAX_PATH_LEN = 2048
 MAX_TRASH_BODY_BYTES = 256 * 1024      # POST /api/trash 的 JSON 请求体上限
+MAX_BACKUP_BODY_BYTES = 32 * 1024 * 1024  # POST /api/backup/upload 的二进制请求体上限（经隧道转发）
 PROXY_META_HEADER = "X-P2P-Meta"
 READONLY_ERROR = "readonly_mode"
 TRASH_DENIED_ERROR = "readonly_mode"
 
-# 严格只读白名单：只读浏览所需的最小接口集合（绝不包含修改/设置/连接密码/回收站浏览）。
+# 严格只读白名单：只读浏览所需的最小接口集合（绝不包含修改/设置/PIN/回收站浏览）。
 READONLY_PATHS = frozenset({
     "/api/state",
     "/api/health",
@@ -66,10 +68,34 @@ READONLY_PATHS = frozenset({
     "/api/thumb",
     "/api/thumbs",
     "/api/file",
+    "/api/meta/facets",
+    "/api/meta/photos",
+    "/api/p2p/status",
+    # Item 116：照片「ⓘ 具体信息」只读接口（双端预览/右键菜单用）
+    "/api/photo/info",
 })
 READONLY_METHODS = frozenset({"GET", "HEAD"})
-# 手机端额外放行的唯一写操作：安全移入回收站（POST /api/trash，仍需连接密码解锁）。
-ALLOWED_WRITE_ROUTES = frozenset({("POST", "/api/trash")})
+# 手机端已鉴权后额外放行的写操作白名单（仍需 PIN 解锁；其余高危险操作一律 403 readonly_mode）。
+# 同时作为 server.py APK 跨源 Bearer 写闸门的唯一路由清单（单一来源）。
+MOBILE_WRITE_PATHS = frozenset({
+    "/api/trash",
+    "/api/favorite",
+    "/api/categories/add",
+    "/api/classify",
+    "/api/classify/batch",
+    "/api/classify-batch",
+    "/api/classify/progress",
+    "/api/photo/rename",
+    "/api/undo",
+    "/api/mobile/quick-buttons",
+    "/api/backup/check",
+    "/api/backup/upload",
+    # Item 115：手机云端相册「📥 导入照片」直投指定图库（原始字节 + query 参数）
+    "/api/feed/upload",
+})
+# 允许携带 query 的写接口（其余写接口仍严格要求精确路径，防绕路）
+_WRITE_QUERY_ALLOWED = frozenset({"/api/feed/upload"})
+ALLOWED_WRITE_ROUTES = frozenset(("POST", path) for path in MOBILE_WRITE_PATHS)
 ALLOWED_UPSTREAM_HEADERS = (
     "Content-Type", "Content-Length", "Content-Range", "Accept-Ranges",
     "Cache-Control", "X-PhotoSorter-Thumb", "Content-Disposition",
@@ -179,7 +205,7 @@ class ReadOnlyPolicy:
     """只读白名单 + 唯一放行的 POST /api/trash（移入回收站）。
 
     非 GET/HEAD 或非白名单 GET 一律 403 readonly_mode；POST /api/trash 必须
-    经连接密码解锁后由代理带合法 JSON 与同源头转发，其它任何写操作仍严格拒绝。
+    经 PIN 解锁后由代理带合法 JSON 与同源头转发，其它任何写操作仍严格拒绝。
     """
 
     def __init__(self, allowed_paths=None, allowed_methods=None,
@@ -192,7 +218,7 @@ class ReadOnlyPolicy:
     def _readonly_denied(method, path):
         return ProxyDenied(
             403, READONLY_ERROR,
-            "P2P 受限浏览模式：已拒绝 %s %s（只允许浏览/下载与安全移入回收站）"
+            "P2P 受限模式：已拒绝 %s %s（只允许浏览/下载与已授权的手机整理操作）"
             % (str(method or "").upper()[:12], str(path or "")[:120]))
 
     def normalize_path(self, raw_path, allowed_paths=None, method="GET") -> str:
@@ -234,11 +260,14 @@ class ReadOnlyPolicy:
                     if str(key).strip().lower() == "range":
                         range_value = sanitize_range_header(value)
             return target, range_value
-        if (method_text, str(raw_path or "").strip()) in self.allowed_writes:
-            # 唯一写操作 POST /api/trash：不接受 query / 路径变体
-            target = self.normalize_path(raw_path, allowed_paths={"/api/trash"},
+        allowed_write_paths = {path for (m, path) in self.allowed_writes if m == method_text}
+        wanted = str(raw_path or "").strip()
+        base_path = wanted.split("?", 1)[0]
+        if base_path in allowed_write_paths and (base_path in _WRITE_QUERY_ALLOWED
+                                                 or wanted == base_path):
+            target = self.normalize_path(raw_path, allowed_paths=allowed_write_paths,
                                          method=method_text)
-            if target != "/api/trash":
+            if base_path not in _WRITE_QUERY_ALLOWED and target != base_path:
                 raise self._readonly_denied(method_text, raw_path)
             return target, None
         raise self._readonly_denied(method_text, raw_path)
@@ -275,9 +304,95 @@ def validate_trash_body(raw_body) -> bytes:
                       ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
-# --------------------------------------------------------------------------- 连接密码会话管理
+_UPLOAD_FORWARD_HEADER_NAMES = (
+    "X-PS-Sha256", "X-PS-Filename", "X-PS-Source", "X-PS-Device", "X-PS-Mtime",
+)
+
+
+def _upload_forward_headers(headers) -> dict:
+    """备份上传经代理转发给本机 server.py 时保留 Content-Type 与 X-PS-* 元数据头。"""
+    out = {"Content-Type": "application/octet-stream"}
+    if not isinstance(headers, dict):
+        return out
+    lowered = {}
+    for key, value in headers.items():
+        if value is None:
+            continue
+        lowered[str(key).strip().lower()] = str(value).strip()
+    ctype = lowered.get("content-type")
+    if ctype:
+        out["Content-Type"] = ctype.replace("\r", "").replace("\n", "")
+    for name in _UPLOAD_FORWARD_HEADER_NAMES:
+        val = lowered.get(name.lower())
+        if not val:
+            continue
+        val = val.replace("\r", " ").replace("\n", " ")
+        try:
+            val.encode("latin-1")
+        except UnicodeEncodeError:
+            val = urllib.parse.quote(val, safe="")
+        out[name] = val
+    return out
+
+
+def _target_base_path(target) -> str:
+    """取白名单目标路径的路径部分（忽略 query），用于 upload 二进制判定等精确比较。"""
+    return str(target or "").split("?", 1)[0]
+
+
+def validate_write_body(target, raw_body) -> bytes:
+    """校验手机端白名单 POST 写接口的请求体（统一 JSON 对象 + 体积上限）。
+
+    - `/api/trash` 继续走更严格的 validate_trash_body（ids 非空字符串数组）；
+    - `/api/undo` 允许空请求体（服务端按 {} 处理）；
+    - 其余白名单写接口必须是合法 JSON 对象（语义校验仍由本机 server.py 负责）。
+    - `/api/feed/upload?name=…&target=…` 允许白名单 query，按 base path 识别为二进制上传。
+    """
+    target = str(target or "")
+    base_path = _target_base_path(target)
+    if base_path == "/api/trash":
+        return validate_trash_body(raw_body)
+    if base_path in ("/api/backup/upload", "/api/feed/upload"):
+        # 备份上传 / 导入照片都是原始字节（或 multipart）：原样透传（边界/字段/哈希由 server.py 严格校验）
+        if isinstance(raw_body, str):
+            raw = raw_body.encode("utf-8")
+        elif isinstance(raw_body, (bytes, bytearray)):
+            raw = bytes(raw_body)
+        elif raw_body is None:
+            raw = b""
+        else:
+            raise ProxyDenied(400, "bad_request", "POST %s 请求体必须是二进制" % target)
+        if not raw:
+            raise ProxyDenied(400, "bad_request", "POST %s 请求体为空" % target)
+        if len(raw) > MAX_BACKUP_BODY_BYTES:
+            raise ProxyDenied(413, "bad_request", "POST %s 请求体过大" % target)
+        return raw
+    if isinstance(raw_body, str):
+        raw = raw_body.encode("utf-8")
+    elif isinstance(raw_body, (bytes, bytearray)):
+        raw = bytes(raw_body)
+    elif raw_body is None:
+        raw = b""
+    else:
+        raise ProxyDenied(400, "bad_request", "POST %s 请求体必须是 JSON" % target)
+    if len(raw) > MAX_TRASH_BODY_BYTES:
+        raise ProxyDenied(413, "bad_request", "POST %s 请求体过大" % target)
+    if not raw:
+        if target == "/api/undo":
+            return b""
+        raise ProxyDenied(400, "bad_request", "POST %s 缺少 JSON 请求体" % target)
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise ProxyDenied(400, "bad_request", "POST %s 请求体不是合法 JSON" % target)
+    if not isinstance(data, dict):
+        raise ProxyDenied(400, "bad_request", "POST %s 请求体必须是 JSON 对象" % target)
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+# --------------------------------------------------------------------------- PIN 会话管理
 class P2PSessionManager:
-    """DataChannel 会话连接密码鉴权：复用 lan_access 的连接密码校验与错误限流。
+    """DataChannel 会话 PIN 鉴权：复用 lan_access 的 6 位 PIN 校验与错误限流。
 
     限流 key 固定为 "p2p"（不按手机端自报 client_id 分开），避免攻击者每次换
     client_id 就绕过错误次数限制；校验失败的统一提示与 lan_access 保持一致。
@@ -293,6 +408,19 @@ class P2PSessionManager:
         self.clock = clock or getattr(lan, "clock", time.time)
         self._lock = threading.RLock()
         self._authed: dict[str, dict] = {}
+
+    def set_pin(self, pin) -> str:
+        """修改 P2P 通道 PIN 并立即生效：同步底层 LanAccess、清空已鉴权 DataChannel 会话。"""
+        text = str(pin if pin is not None else "").strip()
+        if self.lan is not None:
+            # 与主 LAN 共用同一 LanAccess 时重复设置同值不会再次轮换 secret
+            self.lan.set_pin(text)
+        elif not lan_access.PIN_RE.match(text):
+            raise ValueError("PIN 必须是 6 位数字")
+        self.pin = text
+        with self._lock:
+            self._authed.clear()
+        return self.pin
 
     def authenticate(self, client_id, pin) -> dict:
         try:
@@ -322,7 +450,7 @@ class P2PSessionManager:
         result = {
             "ok": False,
             "status": int(info.get("status", 401)),
-            "error": info.get("error", "连接密码不正确"),
+            "error": info.get("error", "PIN 不正确"),
             "remaining": int(info.get("remaining", 0)),
         }
         if info.get("retry_after"):
@@ -351,7 +479,7 @@ class P2PSessionManager:
 
 # --------------------------------------------------------------------------- 本机只读代理
 class P2PProxy:
-    """把已鉴权的只读请求代理到本机 127.0.0.1 服务；绝不放行写接口。"""
+    """把已鉴权请求代理到本机 127.0.0.1 服务；只放行只读浏览 + 手机整理写白名单。"""
 
     def __init__(self, sessions: P2PSessionManager, upstream_port: int,
                  *, upstream_host: str = "127.0.0.1", timeout: float = 30.0,
@@ -366,14 +494,14 @@ class P2PProxy:
         """返回 (target, range_header)；未鉴权 401 auth_required，违规 403 readonly_mode。"""
         cid = str(client_id or "").strip()
         if not self.sessions.is_authed(cid):
-            raise ProxyDenied(401, "auth_required", "需要先通过连接密码校验")
+            raise ProxyDenied(401, "auth_required", "需要先通过 6 位 PIN 校验")
         return self.policy.check(method, raw_path, headers)
 
     @staticmethod
     def _denied_body(status: int, error: str, message: str = "") -> bytes:
         payload = {"ok": False, "error": error}
         if error == READONLY_ERROR:
-            payload["message"] = "P2P 只读浏览模式：已拒绝写/删/改操作"
+            payload["message"] = message or "P2P 受限模式：已拒绝该操作（仅允许浏览/下载与已授权的手机整理操作）"
         elif message:
             payload["message"] = message
         return json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -407,23 +535,27 @@ class P2PProxy:
             handler.close_connection = True
 
     def _decode_proxy_body(self, request: dict, method: str, target: str) -> bytes | None:
-        """从 webrtc-host 请求里解出 body_b64；仅 POST /api/trash 允许带请求体。"""
+        """从 webrtc-host 请求里解出 body_b64；仅白名单 POST 写接口允许携带请求体。"""
         raw_b64 = request.get("body_b64")
         if method != "POST":
             if raw_b64:
                 raise ProxyDenied(400, "bad_request", "GET/HEAD 请求不允许携带请求体")
             return None
-        if target != "/api/trash":
-            raise self._readonly_denied(method, target)
-        if not isinstance(raw_b64, str) or not raw_b64.strip():
-            raise ProxyDenied(400, "bad_request", "POST /api/trash 缺少 JSON 请求体")
-        try:
-            raw = base64.b64decode(raw_b64, validate=True)
-        except (ValueError, TypeError, base64.binascii.Error):
-            raise ProxyDenied(400, "bad_request", "POST /api/trash 请求体编码非法")
-        if len(raw) > MAX_TRASH_BODY_BYTES:
-            raise ProxyDenied(413, "bad_request", "POST /api/trash 请求体过大")
-        return validate_trash_body(raw)
+        if raw_b64 is None or raw_b64 == "":
+            raw = b""
+        elif not isinstance(raw_b64, str):
+            raise ProxyDenied(400, "bad_request", "POST %s 请求体编码非法" % target)
+        else:
+            try:
+                raw = base64.b64decode(raw_b64, validate=True)
+            except (ValueError, TypeError, base64.binascii.Error):
+                raise ProxyDenied(400, "bad_request", "POST %s 请求体编码非法" % target)
+        limit = (MAX_BACKUP_BODY_BYTES
+                 if _target_base_path(target) in ("/api/backup/upload", "/api/feed/upload")
+                 else MAX_TRASH_BODY_BYTES)
+        if len(raw) > limit:
+            raise ProxyDenied(413, "bad_request", "POST %s 请求体过大" % target)
+        return validate_write_body(target, raw)
 
     def fetch_bytes(self, client_id, method, raw_path, headers=None,
                     body=None) -> tuple[int, dict, bytes]:
@@ -435,14 +567,15 @@ class P2PProxy:
         if range_value:
             req_headers["Range"] = range_value
         if method_text == "POST":
-            if target != "/api/trash":
-                raise ProxyDenied(403, READONLY_ERROR, "只允许 POST /api/trash")
-            body_bytes = validate_trash_body(body)
+            body_bytes = validate_write_body(target, body)
             req_headers.update({
                 "Content-Type": "application/json; charset=utf-8",
                 "X-PhotoSorter": "1",
                 "Origin": "http://%s:%d" % (self.upstream_host, self.upstream_port),
             })
+            if _target_base_path(target) in ("/api/backup/upload", "/api/feed/upload"):
+                extra = _upload_forward_headers(headers)
+                req_headers.update(extra)
         conn = http.client.HTTPConnection(self.upstream_host, self.upstream_port,
                                           timeout=self.timeout)
         try:
@@ -485,6 +618,8 @@ class P2PProxy:
                     "X-PhotoSorter": "1",
                     "Origin": "http://%s:%d" % (self.upstream_host, self.upstream_port),
                 })
+                if _target_base_path(target) in ("/api/backup/upload", "/api/feed/upload"):
+                    req_headers.update(_upload_forward_headers(headers))
             conn.request(method, target, body=body_bytes, headers=req_headers)
             resp = conn.getresponse()
             upstream_headers = {}
@@ -599,7 +734,7 @@ def _no_proxy_opener():
 
 
 def _http_json(method: str, url: str, payload=None, headers=None, timeout: float = 3.0):
-    req_headers = {"Cache-Control": "no-store", "X-PhotoSorter": "1"}
+    req_headers = {"Cache-Control": "no-store"}
     req_headers.update(headers or {})
     data = None
     if payload is not None:
@@ -641,6 +776,12 @@ class P2PHost:
         if self.upstream_port <= 0:
             raise ValueError("upstream_port 必须是有效端口")
         self.bridge_url = str(bridge_url or "").strip().rstrip("/")
+        # Item 115：默认免费公共信标（ntfy.sh）——配置的是公开信标地址，宿主内部走
+        # 127.0.0.1 兼容代理（/bridge/* ⇄ ntfy 话题），宿主页与 UDP 隧道无感复用。
+        self.is_public_beacon = public_beacon.is_beacon_url(self.bridge_url)
+        self.public_bridge_url = self.bridge_url if self.is_public_beacon else ""
+        self._beacon_proxy = None
+        self._beacon_http_url = ""
         self.app_home = Path(app_home) if app_home else None
         self.edge_path = str(edge_path or "")
         self.ttl = max(1, int(ttl or default_ttl))
@@ -676,14 +817,39 @@ class P2PHost:
                 initial_code = getattr(identity, "pair_code", "")
             if not initial_secret:
                 initial_secret = getattr(identity, "host_secret", "")
-        self.code = str(initial_code or "").strip().upper()
+        self.code = lan_access.normalize_pair_code(initial_code)
         self.host_secret = str(initial_secret or "").strip().lower()
         self.ice_servers: list = []
         self.registered_at = 0.0
         self.expires_at = 0.0
         self.bridge_reachable = False
         self.last_error = ""
-        self.udp_tunnel = None            # 原生加密 UDP 穿透宿主（懒加载 udp_tunnel 模块）
+        self.udp_tunnel = None            # Item 90：原生加密 UDP 穿透宿主（懒加载 udp_tunnel 模块）
+
+    # ------------------------------------------------------------ 桥接地址 / 公共信标代理
+    def _ensure_bridge_http_url(self) -> str:
+        """宿主内部使用的 /bridge HTTP 基址：公共信标时为本机只读兼容代理地址。"""
+        if not self.is_public_beacon:
+            return self.bridge_url
+        with self._lock:
+            if self._beacon_proxy is None:
+                proxy = public_beacon.BeaconBridgeProxy(self.bridge_url)
+                url = proxy.start()
+                self._beacon_proxy = proxy
+                self._beacon_http_url = url
+                self.log("公共免费信标通道已就绪：%s（本机代理 %s）"
+                         % (self.bridge_url, url))
+            return self._beacon_http_url
+
+    def stop_public_beacon_proxy(self) -> None:
+        proxy = self._beacon_proxy
+        self._beacon_proxy = None
+        self._beacon_http_url = ""
+        if proxy is not None:
+            try:
+                proxy.stop()
+            except Exception:                                   # noqa: BLE001
+                pass
 
     # ------------------------------------------------------------ 桥接登记 / 心跳
     def _resolve_candidates(self) -> list[str]:
@@ -714,7 +880,8 @@ class P2PHost:
         return urls
 
     def _random_code(self, exclude="") -> str:
-        exclude = str(exclude or "").strip().upper()
+        """生成 20 位高熵长配对码（Item 112；旧版为 6 位数字码）。"""
+        exclude = lan_access.normalize_pair_code(exclude)
         for _ in range(100):
             candidate = lan_access.generate_pair_code()
             if candidate != exclude:
@@ -741,7 +908,8 @@ class P2PHost:
         candidates = self._resolve_candidates()
         with self._lock:
             secret = self.host_secret or secrets.token_hex(16)
-            preferred = str(code).strip().upper() if code else str(self.code or "").strip().upper()
+            preferred = lan_access.normalize_pair_code(code) if code \
+                else lan_access.normalize_pair_code(self.code)
         last_error = "登记失败"
         for attempt in range(6):
             current_code = preferred if (attempt == 0 and preferred) \
@@ -753,7 +921,8 @@ class P2PHost:
                 "ttl": self.ttl,
             }
             try:
-                status, data = _http_json("POST", self.bridge_url + "/bridge/register",
+                base_http = self._ensure_bridge_http_url()
+                status, data = _http_json("POST", base_http + "/bridge/register",
                                           payload, timeout=3.0)
             except Exception as exc:                            # noqa: BLE001
                 self.bridge_reachable = False
@@ -762,7 +931,7 @@ class P2PHost:
             if status == 200 and data.get("ok"):
                 now = float(self.clock())
                 with self._lock:
-                    self.code = str(data.get("code") or current_code).upper()
+                    self.code = lan_access.normalize_pair_code(data.get("code") or current_code)
                     self.host_secret = str(data.get("host_secret") or secret).lower()
                     self.registered = True
                     self.registered_at = now
@@ -798,7 +967,8 @@ class P2PHost:
             self.registered = False
         if self.bridge_url and old and old_secret:
             try:
-                _http_json("POST", self.bridge_url + "/bridge/unregister",
+                base_http = self._ensure_bridge_http_url()
+                _http_json("POST", base_http + "/bridge/unregister",
                            {"code": old}, headers={"Authorization": "Bearer " + old_secret},
                            timeout=3.0)
             except Exception:                                   # noqa: BLE001
@@ -816,8 +986,9 @@ class P2PHost:
         if not self.code or not self.host_secret:
             return self.register()
         try:
+            base_http = self._ensure_bridge_http_url()
             status, data = _http_json(
-                "POST", self.bridge_url + "/bridge/refresh",
+                "POST", base_http + "/bridge/refresh",
                 {"code": self.code, "ttl": self.ttl, "candidates": self._resolve_candidates()},
                 headers={"Authorization": "Bearer " + self.host_secret},
                 timeout=3.0)
@@ -923,7 +1094,7 @@ class P2PHost:
         return 0, {"ok": False, "error": "relay 网络错误：%s" % last_err}
 
     def relay_send(self, client_id, kind, data, seq=None) -> dict:
-        """宿主页 → bridge 的数据中转发送（Python 直连自建信标服务，绕开系统代理）。"""
+        """宿主页 → bridge 的数据中转发送（Python 直连信标服务器，绕开系统代理）。"""
         with self._lock:
             code = self.code
             secret = self.host_secret
@@ -1093,11 +1264,17 @@ class P2PHost:
                     time.sleep(0.15)
             shutil.rmtree(profile, ignore_errors=True)
 
-    # ------------------------------------------------------------ 原生 UDP 隧道接线
+    # ------------------------------------------------------------ 原生 UDP 隧道接线（Item 90）
     def _udp_bridge_credentials(self) -> dict:
+        # 公共信标时给 UDP 隧道本地兼容代理地址（/bridge/* 路由一致）；状态展示仍用公开地址
+        try:
+            bridge = self._ensure_bridge_http_url() if self.bridge_url else self.bridge_url
+        except Exception:                                       # noqa: BLE001
+            bridge = self.bridge_url
         with self._lock:
             return {
-                "bridge_url": self.bridge_url,
+                "bridge_url": bridge,
+                "public_bridge_url": self.bridge_url,
                 "code": self.code,
                 "host_secret": self.host_secret,
                 "public_ipv4": self.public_ipv4,
@@ -1177,6 +1354,7 @@ class P2PHost:
             thread.join(timeout=2.0)
         self._heartbeat_thread = None
         self.stop_host_page()
+        self.stop_public_beacon_proxy()
         tunnel = self.udp_tunnel
         if tunnel is not None:
             try:
@@ -1220,6 +1398,23 @@ class P2PHost:
     def authenticate(self, client_id, pin) -> dict:
         return self.sessions.authenticate(client_id, pin)
 
+    def set_pin(self, pin) -> str:
+        """运行时修改 PIN：WebRTC P2P 会话与原生 UDP 隧道同时切换新 PIN 并立即生效。"""
+        value = self.sessions.set_pin(pin)
+        with self._lock:
+            tunnel = self.udp_tunnel
+        if tunnel is not None:
+            setter = getattr(tunnel, "set_pin", None)
+            if callable(setter):
+                try:
+                    setter(value)
+                except Exception as exc:                        # noqa: BLE001
+                    try:
+                        self.log("原生 UDP 隧道同步新 PIN 失败：%s" % exc)
+                    except Exception:                           # noqa: BLE001
+                        pass
+        return value
+
     def proxy_to_handler(self, handler, body) -> None:
         self.proxy.serve_proxy(handler, body)
 
@@ -1237,15 +1432,16 @@ class P2PHost:
                 "enabled": bool(self.enabled),
                 "readonly": True,
                 "bridge_url": self.bridge_url,
-                "signal_mode": getattr(self, "signal_mode", "custom"),
-                "custom_bridge_url": getattr(self, "custom_bridge_url", ""),
+                "bridge_mode": "ntfy-public" if self.is_public_beacon else "bridge-http",
                 "code": self.code,
+                "code_display": lan_access.format_pair_code(self.code),
                 "code_persisted": bool(self.identity),
                 "registered": bool(self.registered),
                 "reachable": bool(self.bridge_reachable),
                 "expires_in": expires_in,
                 "expires_at": self.expires_at or None,
                 "pin": self.sessions.pin,
+                "has_global_ipv6": bool(self.sessions.lan.has_global_ipv6()),
                 "sessions": len(self._channels),
                 "authed_sessions": self.sessions.count_authed(),
                 "session_ids": sorted(self._channels),
@@ -1256,29 +1452,14 @@ class P2PHost:
                 "chunk_size": CHUNK_SIZE,
                 "max_chunk_size": MAX_CHUNK_SIZE,
                 "allowed_paths": sorted(self.policy.allowed_paths),
-                "allowed_writes": ["POST /api/trash"],
-                "mobile_actions": ["browse", "download", "delete_to_trash"],
+                "allowed_writes": ["POST %s" % path for path in sorted(MOBILE_WRITE_PATHS)],
+                "mobile_actions": ["browse", "download", "delete_to_trash",
+                                   "favorite", "classify", "classify_batch", "undo",
+                                   "add_category", "quick_buttons",
+                                   "backup_check", "backup_upload",
+                                   "meta_facets", "meta_photos"],
                 "udp_tunnel": udp_payload,
             }
-
-    def _all_ice_servers(self) -> list:
-        """bridge 下发的 STUN/ICE 配置 + 用户在配置向导里可选填的 TURN 兜底（去重）。"""
-        merged = []
-        seen = set()
-        for item in (list(getattr(self, "ice_servers", None) or [])
-                     + list(getattr(self, "extra_ice_servers", None) or [])):
-            if not isinstance(item, dict):
-                continue
-            urls = item.get("urls") or []
-            if isinstance(urls, str):
-                urls = [urls]
-            key = (tuple(str(u) for u in urls), str(item.get("username") or ""),
-                   str(item.get("credential") or ""))
-            if not key[0] or key in seen:
-                continue
-            seen.add(key)
-            merged.append(dict(item))
-        return merged
 
     def host_config_payload(self) -> dict:
         udp_payload = self._udp_tunnel_payload()
@@ -1286,12 +1467,17 @@ class P2PHost:
             if not (self.registered and self.code and self.host_secret):
                 return {"ok": False, "error": "not_registered", "retry": True,
                         "last_error": self.last_error}
+            internal_bridge = (self._beacon_http_url if self.is_public_beacon
+                               else self.bridge_url) or self.bridge_url
             return {
                 "ok": True,
-                "bridge_url": self.bridge_url,
+                "bridge_url": internal_bridge,
+                "public_bridge_url": self.public_bridge_url or self.bridge_url,
+                "bridge_mode": "ntfy-public" if self.is_public_beacon else "bridge-http",
                 "code": self.code,
+                "code_display": lan_access.format_pair_code(self.code),
                 "host_secret": self.host_secret,
-                "ice_servers": self._all_ice_servers(),
+                "ice_servers": list(self.ice_servers or []),
                 "pin_required": True,
                 "chunk_size": CHUNK_SIZE,
                 "max_chunk_size": MAX_CHUNK_SIZE,

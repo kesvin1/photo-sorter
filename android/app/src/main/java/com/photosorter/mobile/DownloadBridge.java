@@ -24,6 +24,7 @@ import android.os.Looper;
 import android.provider.MediaStore;
 import android.util.Base64;
 import android.webkit.JavascriptInterface;
+import android.webkit.WebView;
 import android.widget.Toast;
 
 import org.json.JSONObject;
@@ -45,8 +46,10 @@ public class DownloadBridge {
     private static final long MAX_FILE_BYTES = 4L * 1024 * 1024 * 1024;
 
     private final Context context;
+    private final MainActivity mainActivity;
     private final SharedPreferences prefs;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final MediaBackupBridge mediaBackupBridge;
     private final Map<String, Session> sessions = new ConcurrentHashMap<>();
     private volatile NativeUdpTunnel nativeTunnel;
     private volatile LocalTunnelProxy tunnelProxy;
@@ -87,8 +90,78 @@ public class DownloadBridge {
 
     public DownloadBridge(Context context) {
         this.context = context.getApplicationContext();
+        this.mainActivity = (context instanceof MainActivity) ? (MainActivity) context : null;
         this.prefs = this.context.getSharedPreferences("photo_sorter_prefs", Context.MODE_PRIVATE);
+        this.mediaBackupBridge = new MediaBackupBridge(context);
         mainHandler.postDelayed(idleSweeper, IDLE_SWEEP_INTERVAL_MS);
+    }
+
+    /** MainActivity 注入 WebView，供系统多选器回调把结果通知前端 JS。 */
+    public void setWebView(WebView webView) {
+        mediaBackupBridge.setWebView(webView);
+    }
+
+    /** MainActivity.onActivityResult 转发（系统文件/相册多选器）。 */
+    public void onActivityResult(int requestCode, int resultCode, Intent data) {
+        mediaBackupBridge.onActivityResult(requestCode, resultCode, data);
+    }
+
+    /** Item 116：打开原生相机扫码页；结果通过 MainActivity → window.__psQrScanned 异步回调。 */
+    @JavascriptInterface
+    public String scanQrCode() {
+        if (mainActivity == null) {
+            return "{\"ok\":false,\"error\":\"当前环境不支持相机扫码\"}";
+        }
+        try {
+            mainActivity.startQrScan();
+            return "{\"ok\":true,\"started\":true}";
+        } catch (Exception e) {
+            return "{\"ok\":false,\"error\":\"打开相机扫码失败："
+                    + e.getClass().getSimpleName() + "\"}";
+        }
+    }
+
+    // ------------------------------------------------------------ 手机相册备份桥（Item 107）
+    @JavascriptInterface
+    public String listMediaAlbums() {
+        return mediaBackupBridge.listMediaAlbums();
+    }
+
+    /** Item 116：轻量相册浏览（不预计算 SHA-256，limit<=0 表示全部）。 */
+    @JavascriptInterface
+    public String listMediaForGallery(String bucketIdsJson, int limit) {
+        return mediaBackupBridge.listMediaForGallery(bucketIdsJson, limit);
+    }
+
+    /** Item 116：本地相册缩略图（返回 data:image/jpeg;base64,...，失败返回空串）。 */
+    @JavascriptInterface
+    public String getThumbnailDataUrl(String uriText, int maxPx) {
+        return mediaBackupBridge.getThumbnailDataUrl(uriText, maxPx);
+    }
+
+    @JavascriptInterface
+    public String scanAlbumItems(String bucketIdsJson) {
+        return mediaBackupBridge.scanAlbumItems(bucketIdsJson);
+    }
+
+    @JavascriptInterface
+    public String listAlbumMedia(String album) {
+        return mediaBackupBridge.listAlbumMedia(album);
+    }
+
+    @JavascriptInterface
+    public String pickMediaFiles() {
+        return mediaBackupBridge.pickMediaFiles();
+    }
+
+    @JavascriptInterface
+    public String getPickedMedia() {
+        return mediaBackupBridge.getPickedMedia();
+    }
+
+    @JavascriptInterface
+    public String uploadMediaItem(String uri, String targetUrl, String headersJson) {
+        return mediaBackupBridge.uploadMediaItem(uri, targetUrl, headersJson);
     }
 
     /** MainActivity 创建原生 UDP 隧道与本地回环代理后注入，供 WebView JS 桥调用。 */
@@ -446,23 +519,6 @@ public class DownloadBridge {
         } catch (Exception ignored) {}
     }
 
-    /** 扫码能力探测：APK 内 true（系统相机拍照 + ZXing 本地解码）。 */
-    @JavascriptInterface
-    public boolean hasQrScanner() {
-        return context instanceof MainActivity;
-    }
-
-    /** 拉起系统相机扫码：结果通过 window.__psQrResult(callbackId, text, error) 异步回调。 */
-    @JavascriptInterface
-    public void scanQr(String callbackId) {
-        final String cid = callbackId == null ? "" : callbackId;
-        try {
-            if (context instanceof MainActivity) {
-                ((MainActivity) context).startQrScan(cid);
-            }
-        } catch (Exception ignored) {}
-    }
-
     @JavascriptInterface
     public String getPref(String key) {
         if (key == null) return "";
@@ -476,9 +532,16 @@ public class DownloadBridge {
     @JavascriptInterface
     public void setPref(String key, String value) {
         if (key == null) return;
+        final String text = value == null ? "" : value;
         try {
-            prefs.edit().putString(key, value == null ? "" : value).apply();
+            prefs.edit().putString(key, text).apply();
         } catch (Exception ignored) {}
+        // Item 114：主题切到浅/深/跟随系统时同步原生背景、状态栏/导航栏与系统 night 模式
+        if ("ps_theme_mode".equals(key) && mainActivity != null) {
+            try {
+                mainActivity.applyThemeMode(text);
+            } catch (Exception ignored) {}
+        }
     }
 
     @JavascriptInterface

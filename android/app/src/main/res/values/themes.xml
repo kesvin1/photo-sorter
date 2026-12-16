@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+-->
+<resources>
+    <color name="ps_window_bg">#F2F3F5</color>
+    <color name="ps_bar_bg">#F2F3F5</color>
+
+    <style name="PhotoSorterTheme" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/ps_window_bg</item>
+        <item name="android:colorBackground">@color/ps_window_bg</item>
+        <item name="android:statusBarColor">@color/ps_bar_bg</item>
+        <item name="android:navigationBarColor">@color/ps_bar_bg</item>
+        <item name="android:windowDrawsSystemBarBackgrounds">true</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
+</resources>

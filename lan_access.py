@@ -6,10 +6,10 @@
   - 默认模式（不加 --lan / 不设 PHOTO_SORTER_LAN=1）：服务仍只绑 127.0.0.1，
     本机免密码，旧行为 100% 不变。
   - --lan 模式：绑定双栈（:: + IPV6_V6ONLY=0，失败回退 0.0.0.0），启动生成随机
-    连接密码与随机 HMAC 签名秘钥；127.0.0.1 / ::1 本机免登，远端/局域网
+    6 位数字 PIN 与随机 HMAC 签名秘钥；127.0.0.1 / ::1 本机免登，远端/局域网
     访问 /api/* 需携带 Cookie 或 Bearer Token（/api/health 极简健康状态、
     /api/lan/auth 登录接口、静态页除外）。
-  - POST /api/lan/auth 校验连接密码，按来源 IP 限制错误次数防爆破；成功后签发
+  - POST /api/lan/auth 校验 PIN，按来源 IP 限制错误次数防爆破；成功后签发
     HMAC 签名 Token（Cookie: ps_lan_token HttpOnly SameSite=Lax + JSON token）。
   - 探测本机候选直连地址：私有 IPv4（10/8、172.16/12、192.168/16 等）+ 全局
     单播 IPv6，过滤 fe80:: 链路本地；排序优先级：局域网 IPv4 → 全局 IPv6。
@@ -41,29 +41,30 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
+import public_beacon
+
 LAN_ENV = "PHOTO_SORTER_LAN"
 BRIDGE_ENV = "PHOTO_SORTER_BRIDGE_URL"
 COOKIE_NAME = "ps_lan_token"
-# 登出时清除浏览器 HttpOnly Cookie（Max-Age=0 + 同名同 Path）
-LOGOUT_COOKIE = COOKIE_NAME + "=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"
 DEFAULT_SESSION_TTL = 12 * 3600
 DEFAULT_MAX_ATTEMPTS = 5
 DEFAULT_ATTEMPT_WINDOW = 60.0
 DEFAULT_BRIDGE_TTL = 900
 
-# 连接密码（原 6 位数字 PIN 升级为自定义口令）：4~64 位可打印 ASCII（字母/数字/符号，不含空格）
-# 老的 6 位数字 PIN 天然是它的子集，完全兼容。
-PASSWORD_RE = re.compile(r"^[\x21-\x7E]{4,64}$")
-PIN_RE = PASSWORD_RE  # 向后兼容别名
-# 配对码：默认随机 12 位大写字母+数字（公共信令下作为 E2E 密钥派生材料，熵足够抗离线猜解）；
-# 仍兼容旧的 6 位纯数字码（^[A-Z0-9]{6,16}$）。
-PAIR_CODE_RE = re.compile(r"^[A-Z0-9]{6,16}$")
-PAIR_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+PIN_RE = re.compile(r"^\d{6}$")
+# Item 112：长高熵配对码（二维码密钥）——去掉易混淆字符 0/1/I/L/O/U 的 30 字符表，
+# 20 位 ≈ 98 bit 熵；展示时按 5 位一组分块（ABCDE-FGHIJ-KLMNO-PQRST），传输/存储用无连字符规范形式。
+PAIR_CODE_ALPHABET = "23456789ABCDEFGHJKMNPQRSTVWXYZ"
+PAIR_CODE_LENGTH = 20
+PAIR_CODE_GROUP = 5
+PAIR_CODE_RE = re.compile(r"^[%s]{%d}$" % (PAIR_CODE_ALPHABET, PAIR_CODE_LENGTH))
+_PAIR_CODE_SEP_RE = re.compile(r"[\s\-_]+")
 _HOST_V6_RE = re.compile(r"^\[([0-9a-f:.]+)\](?::(\d{1,5}))?$")
 _HOST_PORT_RE = re.compile(r"^([a-z0-9](?:[a-z0-9.\-]*[a-z0-9])?)(?::(\d{1,5}))?$")
 
 # 免鉴权的 API 路径（静态页由 server._static 单独放行）
-LAN_EXEMPT_API = frozenset({"/api/health", "/api/healthz", "/api/lan/auth"})
+# /api/apk/download：局域网扫码推送手机安装包（Host 白名单仍由 server._host_allowed 把关）
+LAN_EXEMPT_API = frozenset({"/api/health", "/api/healthz", "/api/lan/auth", "/api/apk/download"})
 # 安卓 APK WebView 本地打包资源域（仅 --lan 模式下允许该 Origin 的跨源直连 CORS）
 APK_ORIGIN = "https://appassets.androidplatform.net"
 CORS_ALLOWED_ORIGINS = frozenset({APK_ORIGIN})
@@ -94,28 +95,27 @@ def generate_pin() -> str:
     return "%06d" % secrets.randbelow(1000000)
 
 
-def generate_pair_code(length: int = 12) -> str:
-    """生成高熵随机配对码（默认 12 位大写字母+数字，约 60 bit）。"""
-    n = max(6, min(int(length or 12), 16))
-    return "".join(secrets.choice(PAIR_CODE_ALPHABET) for _ in range(n))
-
-
-def generate_password(length: int = 14) -> str:
-    """生成随机连接密码（字母+数字+符号，满足 PASSWORD_RE）。"""
-    symbols = "!@#$%^&*-_=+"
-    alphabet = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-    n = max(8, min(int(length or 14), 64))
-    chars = [secrets.choice(alphabet) for _ in range(n - 2)]
-    chars.append(secrets.choice(symbols))
-    chars.append(secrets.choice("23456789"))
-    secrets.SystemRandom().shuffle(chars)
-    return "".join(chars)
-
-
 def normalize_pair_code(raw) -> str:
-    code = str(raw or "").strip().upper()
-    if not PAIR_CODE_RE.match(code):
-        raise ValueError("配对码必须是 6-16 位大写字母/数字")
+    """把用户输入/二维码里的配对码规整成规范形式：去空白/连字符/下划线并转大写。"""
+    return _PAIR_CODE_SEP_RE.sub("", str(raw or "").strip().upper())
+
+
+def is_valid_pair_code(raw) -> bool:
+    """是否是当前版本的 20 位高熵长配对码（允许分块连字符输入）。"""
+    return bool(PAIR_CODE_RE.fullmatch(normalize_pair_code(raw)))
+
+
+def generate_pair_code() -> str:
+    """生成 20 位高熵长配对码（30 字符表，约 98 bit 熵，规范形式无连字符）。"""
+    return "".join(secrets.choice(PAIR_CODE_ALPHABET) for _ in range(PAIR_CODE_LENGTH))
+
+
+def format_pair_code(raw) -> str:
+    """展示用分块格式：20 位 → 5 位一组（ABCDE-FGHIJ-KLMNO-PQRST）；短码/空值原样返回。"""
+    code = normalize_pair_code(raw)
+    if len(code) == PAIR_CODE_LENGTH:
+        return "-".join(code[i:i + PAIR_CODE_GROUP]
+                        for i in range(0, PAIR_CODE_LENGTH, PAIR_CODE_GROUP))
     return code
 
 
@@ -373,6 +373,25 @@ def detect_local_addresses(port: int = 0, adapters=_UNSET) -> list[dict]:
     return physical if physical else virtual
 
 
+def detect_global_ipv6_addresses(adapters=_UNSET) -> list[str]:
+    """探测本机公网/全局单播 IPv6 地址（排除 ::1、fe80:: 链路本地、ULA、组播等非全局地址）。"""
+    out: list[str] = []
+    for item in detect_local_addresses(0, adapters):
+        host = str(item.get("host") or "").strip()
+        if item.get("kind") != "global_ipv6" or not host:
+            continue
+        if classify_ip(host) != "global_ipv6":
+            continue
+        if host not in out:
+            out.append(host)
+    return out
+
+
+def has_global_ipv6(adapters=_UNSET) -> bool:
+    """本机当前是否有可用的公网/全局单播 IPv6 地址（用于手机连接第 2 步新手引导）。"""
+    return bool(detect_global_ipv6_addresses(adapters))
+
+
 def candidate_url(entry) -> str:
     if isinstance(entry, dict):
         if entry.get("url"):
@@ -506,8 +525,7 @@ def api_requires_auth(path: str) -> bool:
         return False
     if path in LAN_EXEMPT_API:
         return False
-    return (path == "/api" or path.startswith("/api/")
-            or path == "/bridge" or path.startswith("/bridge/"))
+    return path == "/api" or path.startswith("/api/")
 
 
 def _b64url_encode(data: bytes) -> str:
@@ -548,17 +566,20 @@ def _http_json(method: str, url: str, payload=None, timeout: float = 3.0):
 
 
 class MobileIdentity:
-    """手机连接用的持久身份：配对码 + host_secret + 连接密码。
+    """手机连接用的持久身份：长高熵配对码 + host_secret + 6 位 PIN。
 
     落在用户数据目录（`<app_home>/mobile_identity.json`，默认
-    `%LOCALAPPDATA%\\PhotoSorter`，绝不进仓库），服务重启后配对码 / 连接密码都保持不变：
+    `%LOCALAPPDATA%\\PhotoSorter`，绝不进仓库），服务重启后配对码 / PIN 都保持不变：
       - 中转房间过期后，用同一个配对码 + 同一个 host_secret 重新登记 / 续期即可复用原码
         （桥接服务按 code 建房间、按 secret 摘要认主，同码同 secret 会走「更新续期」分支）；
-      - 只有手动重置（或该码在公共桥接服务上被别的 secret 占用）才会换新码并重新落盘。
+      - 只有手动重置（或该码在公共桥接服务上被别的 secret 占用）才会换新码并重新落盘；
+      - Item 112：配对码从 6 位数字升级为 20 位高熵长密钥（约 98 bit 熵）；旧版 6 位数字码
+        读盘时自动升级为新长码并落盘（保留 host_secret 与 PIN）。
     只使用标准库；构造时不读写磁盘，load_or_create()/save() 才碰文件。
     """
 
     FILE_NAME = "mobile_identity.json"
+    VERSION = 2
 
     def __init__(self, home=None, *, clock=None):
         if home is None or str(home).strip() == "":
@@ -581,14 +602,14 @@ class MobileIdentity:
     # ------------------------------------------------------------ 读写
     def _defaults(self):
         return {
-            "version": 1,
+            "version": self.VERSION,
             "pair_code": generate_pair_code(),
             "host_secret": secrets.token_hex(16),
             "pin": generate_pin(),
         }
 
     def load_or_create(self) -> "MobileIdentity":
-        """读盘；缺文件/字段损坏则补默认值并落盘。文件读写失败时退化为内存值并记 last_error。"""
+        """读盘；缺文件/字段损坏则补默认值并落盘。旧版 6 位数字配对码自动升级为长码并落盘。"""
         with self._lock:
             data = {}
             try:
@@ -599,8 +620,10 @@ class MobileIdentity:
             except (OSError, ValueError):
                 data = {}
             defaults = self._defaults()
-            code = str(data.get("pair_code") or "").strip().upper()
-            if not PAIR_CODE_RE.match(code):
+            raw_code = str(data.get("pair_code") or "").strip()
+            code = normalize_pair_code(raw_code)
+            if not PAIR_CODE_RE.fullmatch(code):
+                # 旧 6 位数字码 / 损坏码：直接升级成新的 20 位高熵长配对码
                 code = defaults["pair_code"]
             secret = str(data.get("host_secret") or "").strip().lower()
             if not re.fullmatch(r"[0-9a-f]{32,}", secret):
@@ -608,10 +631,14 @@ class MobileIdentity:
             pin = str(data.get("pin") or "").strip()
             if not PIN_RE.match(pin):
                 pin = defaults["pin"]
-            changed = (code != str(data.get("pair_code") or "").strip().upper()
+            try:
+                raw_version = int(data.get("version") or 0)
+            except (TypeError, ValueError):
+                raw_version = 0
+            changed = (code != raw_code
                        or secret != str(data.get("host_secret") or "").strip().lower()
                        or pin != str(data.get("pin") or "").strip()
-                       or int(data.get("version") or 0) != 1)
+                       or raw_version != self.VERSION)
             self.pair_code, self.host_secret, self.pin = code, secret, pin
             self.loaded = True
             if changed:
@@ -625,7 +652,7 @@ class MobileIdentity:
         """原子写（先写同目录临时文件再 os.replace），保证不会写出一半损坏的 JSON。"""
         with self._lock:
             payload = {
-                "version": 1,
+                "version": self.VERSION,
                 "pair_code": self.pair_code,
                 "host_secret": self.host_secret,
                 "pin": self.pin,
@@ -649,9 +676,9 @@ class MobileIdentity:
         """改字段并落盘（只认 pair_code / host_secret / pin）。"""
         with self._lock:
             if "pair_code" in fields:
-                code = str(fields["pair_code"] or "").strip().upper()
-                if not PAIR_CODE_RE.match(code):
-                    raise ValueError("配对码必须是 6-16 位大写字母/数字")
+                code = normalize_pair_code(fields["pair_code"])
+                if not PAIR_CODE_RE.fullmatch(code):
+                    raise ValueError("配对码必须是 20 位高熵配对密钥（字母/数字，可带分块连字符）")
                 self.pair_code = code
             if "host_secret" in fields:
                 secret = str(fields["host_secret"] or "").strip().lower()
@@ -660,31 +687,33 @@ class MobileIdentity:
                 self.host_secret = secret
             if "pin" in fields:
                 pin = str(fields["pin"] or "").strip()
-                if not PASSWORD_RE.match(pin):
-                    raise ValueError("连接密码必须是 4-64 位字母/数字/符号（不含空格）")
+                if not PIN_RE.match(pin):
+                    raise ValueError("PIN 必须是 6 位数字")
                 self.pin = pin
             self.loaded = True
             self.save()
             return self
 
+    def set_pin(self, pin) -> str:
+        """设置自定义 6 位数字 PIN 并原子落盘到 mobile_identity.json。"""
+        with self._lock:
+            text = str(pin if pin is not None else "").strip()
+            if not PIN_RE.match(text):
+                raise ValueError("PIN 必须是 6 位数字")
+            self.update(pin=text)
+            return self.pin
+
     def reset_pair_code(self) -> str:
-        """手动重置配对码：换一个与当前不同的随机码并落盘。"""
+        """手动重置配对码：一定换一个与当前不同的 20 位高熵长配对码并落盘。"""
         with self._lock:
             old = self.pair_code
+            code = generate_pair_code()
             for _ in range(50):
-                code = generate_pair_code()
                 if code != old:
                     break
+                code = generate_pair_code()
             self.update(pair_code=code)
             return code
-
-    def set_password(self, password: str) -> str:
-        """设置自定义连接密码（字母/数字/符号，4-64 位），立即落盘。"""
-        text = str(password or "").strip()
-        if not PASSWORD_RE.match(text):
-            raise ValueError("连接密码必须是 4-64 位字母/数字/符号（不含空格）")
-        self.update(pin=text)
-        return text
 
     def reset_pin(self) -> str:
         with self._lock:
@@ -697,12 +726,13 @@ class MobileIdentity:
             return pin
 
     def as_dict(self) -> dict:
-        return {"pair_code": self.pair_code, "pin": self.pin, "path": str(self.path),
+        return {"pair_code": self.pair_code, "pair_code_display": format_pair_code(self.pair_code),
+                "pin": self.pin, "path": str(self.path),
                 "loaded": self.loaded, "last_error": self.last_error}
 
 
 class LanAccess:
-    """一次服务进程内的局域网鉴权/地址探测配置（连接密码、签名秘钥只驻内存）。"""
+    """一次服务进程内的局域网鉴权/地址探测配置（PIN、签名秘钥只驻内存）。"""
 
     def __init__(self, enabled=True, port=0, pin=None, secret=None, *,
                  session_ttl=DEFAULT_SESSION_TTL,
@@ -716,8 +746,8 @@ class LanAccess:
                  bridge_url=None):
         self.enabled = bool(enabled)
         self.pin = str(pin) if pin is not None else generate_pin()
-        if not PASSWORD_RE.match(self.pin):
-            raise ValueError("连接密码必须是 4-64 位字母/数字/符号（不含空格）")
+        if not PIN_RE.match(self.pin):
+            raise ValueError("局域网 PIN 必须是 6 位数字")
         self.secret = str(secret) if secret else secrets.token_hex(32)
         self.session_ttl = int(session_ttl)
         self.max_attempts = max(1, int(max_attempts))
@@ -733,7 +763,6 @@ class LanAccess:
         self.bind_mode = ""
         self._lock = threading.RLock()
         self._failures: dict[str, list[float]] = {}
-        self._revoked_tokens: dict[str, float] = {}     # jti/摘要 -> exp，登出吊销集（过期自动清理）
         self.addresses: list[dict] = []
         self._allowed_ips: set[str] = set()
         self._local_names: set[str] = set()
@@ -744,7 +773,9 @@ class LanAccess:
     def bridge_url(self) -> str:
         if self._bridge_url_override is not None:
             return str(self._bridge_url_override or "").strip()
-        return str(os.environ.get(BRIDGE_ENV, "") or "").strip()
+        env = str(os.environ.get(BRIDGE_ENV, "") or "").strip()
+        # Item 115：零配置默认使用免费公共信标（ntfy.sh），不绑定任何私人 IP
+        return env or public_beacon.DEFAULT_BEACON_URL
 
     def refresh_addresses(self, port=None) -> list[dict]:
         if port is not None:
@@ -896,38 +927,6 @@ class LanAccess:
                        hashlib.sha256).digest()
         return "%s.%s" % (body, _b64url_encode(sig))
 
-    @staticmethod
-    def _revoke_key(data, token: str) -> str:
-        jti = str((data or {}).get("jti") or "").strip()
-        if jti:
-            return "jti:" + jti
-        return "tok:" + hashlib.sha256(str(token or "").encode("utf-8")).hexdigest()
-
-    def _purge_revoked(self, now: float) -> None:
-        stale = [key for key, exp in self._revoked_tokens.items() if float(exp) <= float(now)]
-        for key in stale:
-            self._revoked_tokens.pop(key, None)
-
-    def revoke_token(self, token: str) -> bool:
-        """把仍有效的已签发 token 记入内存吊销集合（按 exp 自动过期清理）。"""
-        token_text = str(token or "").strip()
-        if not token_text:
-            return False
-        data = self.verify_token(token_text)
-        if not data:
-            return False
-        now = float(self.clock())
-        exp = float(data.get("exp") or 0)
-        key = self._revoke_key(data, token_text)
-        with self._lock:
-            self._purge_revoked(now)
-            self._revoked_tokens[key] = exp
-        return True
-
-    def revoke_headers_token(self, headers) -> bool:
-        """按请求头（优先 Bearer，其次 Cookie）找到 token 并吊销。"""
-        return self.revoke_token(self.token_from_headers(headers))
-
     def verify_token(self, token: str):
         if not token or "." not in str(token):
             return None
@@ -940,14 +939,8 @@ class LanAccess:
             data = json.loads(_b64url_decode(body).decode("utf-8"))
             if not isinstance(data, dict):
                 return None
-            now = float(self.clock())
-            if float(data.get("exp") or 0) <= now:
+            if float(data.get("exp") or 0) <= float(self.clock()):
                 return None
-            key = self._revoke_key(data, token)
-            with self._lock:
-                self._purge_revoked(now)
-                if key in self._revoked_tokens:
-                    return None
             return data
         except Exception:                                       # noqa: BLE001
             return None
@@ -957,7 +950,21 @@ class LanAccess:
             return True
         return self.verify_token(self.token_from_headers(headers)) is not None
 
-    # ------------------------------------------------------------ 连接密码登录 / 限流
+    def set_pin(self, pin) -> str:
+        """运行时修改 6 位 PIN：立即生效，清空错误计数并轮换 Token 签名密钥（旧 Token 立即失效）。"""
+        text = str(pin if pin is not None else "").strip()
+        if not PIN_RE.match(text):
+            raise ValueError("PIN 必须是 6 位数字")
+        with self._lock:
+            changed = text != self.pin
+            self.pin = text
+            self._failures.clear()
+            if changed:
+                # 轮换 Token 签名密钥：改 PIN 后旧 LAN / APK Bearer Token 立即失效
+                self.secret = secrets.token_hex(32)
+        return text
+
+    # ------------------------------------------------------------ PIN 登录 / 限流
     def _purge_failures(self, now: float) -> None:
         stale = []
         for key, stamps in self._failures.items():
@@ -970,7 +977,7 @@ class LanAccess:
             self._failures.pop(key, None)
 
     def authenticate(self, pin, client_ip):
-        """校验连接密码；返回 (ok, info)。失败带 HTTP 状态码（401/429）与剩余次数。"""
+        """校验 PIN；返回 (ok, info)。失败带 HTTP 状态码（401/429）与剩余次数。"""
         key = normalize_ip_text(client_ip)
         now = float(self.clock())
         candidate = str(pin if pin is not None else "").strip()
@@ -981,11 +988,11 @@ class LanAccess:
                 wait = max(1, int(math.ceil(self.attempt_window - (now - failures[0]))))
                 return False, {
                     "status": 429,
-                    "error": "连接密码尝试过于频繁，请 %d 秒后再试" % wait,
+                    "error": "PIN 尝试过于频繁，请 %d 秒后再试" % wait,
                     "retry_after": wait,
                     "remaining": 0,
                 }
-            if PASSWORD_RE.match(candidate) and hmac.compare_digest(candidate, self.pin):
+            if PIN_RE.match(candidate) and hmac.compare_digest(candidate, self.pin):
                 self._failures.pop(key, None)
                 token = self.issue_token(now)
                 ttl = int(self.session_ttl)
@@ -1002,7 +1009,7 @@ class LanAccess:
                 wait = max(1, int(math.ceil(self.attempt_window)))
                 return False, {
                     "status": 429,
-                    "error": "连接密码连续输错 %d 次，已锁定，请 %d 秒后再试" % (
+                    "error": "PIN 连续输错 %d 次，已锁定，请 %d 秒后再试" % (
                         len(failures), wait),
                     "retry_after": wait,
                     "remaining": 0,
@@ -1010,7 +1017,7 @@ class LanAccess:
             remaining = self.max_attempts - len(failures)
             return False, {
                 "status": 401,
-                "error": "连接密码不正确，还可以尝试 %d 次" % remaining,
+                "error": "PIN 不正确，还可以尝试 %d 次" % remaining,
                 "remaining": remaining,
             }
 
@@ -1020,6 +1027,7 @@ class LanAccess:
         info = {
             "configured": bool(url),
             "url": url,
+            "mode": "ntfy-public" if public_beacon.is_beacon_url(url) else "bridge-http",
             "reachable": None,
             "active_rooms": None,
             "last": None,
@@ -1029,6 +1037,11 @@ class LanAccess:
             last["expired"] = bool(float(last.get("expires_at") or 0)
                                    <= float(self.clock()))
             info["last"] = last
+        if public_beacon.is_beacon_url(url):
+            # 公共免费信标不走本地 /bridge/health 探活：有未过期登记视为可用
+            last = info.get("last") or {}
+            info["reachable"] = bool(last and not last.get("expired"))
+            return info
         if url:
             try:
                 status, data = _http_json("GET", url.rstrip("/") + "/bridge/health",
@@ -1041,6 +1054,17 @@ class LanAccess:
             except Exception:                                   # noqa: BLE001
                 info["reachable"] = False
         return info
+
+    def has_global_ipv6(self) -> bool:
+        """检测本机是否拥有公网/全局单播 IPv6（排除 ::1 / fe80::；显式 candidate_ips 时按配置判断）。"""
+        if self.enabled and self.candidate_ips is not None:
+            return any(str(item.get("kind") or "") == "global_ipv6"
+                       for item in (self.addresses or []))
+        if self.enabled and self.extra_ips:
+            if any(str(item.get("kind") or "") == "global_ipv6"
+                   for item in (self.addresses or [])):
+                return True
+        return has_global_ipv6()
 
     def info_payload(self) -> dict:
         bridge = self.bridge_status_payload()
@@ -1058,6 +1082,7 @@ class LanAccess:
             "auth_required": True,
             "bridge": bridge,
             "bind_mode": self.bind_mode,
+            "has_global_ipv6": bool(self.has_global_ipv6()),
         }
 
     def register_bridge(self, bridge_url=None, ttl=None, code=None,
@@ -1073,6 +1098,7 @@ class LanAccess:
             raise ValueError("未配置桥接服务地址（设置 PHOTO_SORTER_BRIDGE_URL）")
         if bridge_url is not None:
             self._bridge_url_override = base
+        beacon_mode = public_beacon.is_beacon_url(base)
         candidates = [item["url"] for item in self.addresses]
         if not candidates:
             raise ValueError("没有探测到可用的局域网 IPv4 或全局 IPv6 地址")
@@ -1084,21 +1110,34 @@ class LanAccess:
             ttl_value = DEFAULT_BRIDGE_TTL
         secret = str(secret).strip().lower() if secret else secrets.token_hex(16)
         last_error = "未知错误"
+        normalized_code = normalize_pair_code(code)
         for attempt in range(4):
-            current_code = str(code).strip().upper() if (code and attempt == 0) \
-                else "%06d" % secrets.randbelow(1000000)
+            current_code = normalized_code if (normalized_code and attempt == 0) \
+                else generate_pair_code()
             payload = {
                 "code": current_code,
                 "candidates": candidates,
                 "secret": secret,
                 "ttl": ttl_value,
             }
+            proxy = None
+            req_base = base
+            if beacon_mode:
+                proxy = public_beacon.BeaconBridgeProxy(base)
+                try:
+                    req_base = proxy.start()
+                except Exception as exc:                        # noqa: BLE001
+                    last_error = "公共信标本机代理启动失败：%s" % exc
+                    break
             try:
-                status, data = _http_json("POST", base + "/bridge/register", payload,
+                status, data = _http_json("POST", req_base + "/bridge/register", payload,
                                           timeout=timeout)
             except Exception as exc:                            # noqa: BLE001
                 last_error = "%s: %s" % (type(exc).__name__, exc)
                 break
+            finally:
+                if proxy is not None:
+                    proxy.stop()
             if status == 200 and data.get("ok"):
                 now = float(self.clock())
                 self.last_bridge = {
@@ -1109,11 +1148,16 @@ class LanAccess:
                     "expires_at": now + ttl_value,
                     "ttl": ttl_value,
                 }
-                connect_url = "%s/connect?bridge=%s&code=%s" % (
-                    base,
-                    urllib.parse.quote(base, safe=""),
-                    urllib.parse.quote(current_code),
-                )
+                if beacon_mode:
+                    connect_url = "photosorter://pair?bridge=%s&code=%s" % (
+                        urllib.parse.quote(base, safe=""),
+                        urllib.parse.quote(current_code))
+                else:
+                    connect_url = "%s/connect?bridge=%s&code=%s" % (
+                        base,
+                        urllib.parse.quote(base, safe=""),
+                        urllib.parse.quote(current_code),
+                    )
                 return {
                     "ok": True,
                     "bridge_url": base,

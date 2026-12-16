@@ -1,14 +1,50 @@
 <!doctype html>
 <!--
-照片筛选器界面骨架：主画布「我的图库」+ 大图分拣页 + 回收站
 -->
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="color-scheme" content="light">
+<meta name="color-scheme" content="light dark">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%232563eb'/%3E%3Cpath d='M5 6h14v12H5z' fill='%23fff'/%3E%3C/svg%3E">
 <title>照片筛选器</title>
+<script>
+/* Item 105 追加：首帧前应用三态主题（ps_theme_mode）与精简动效（ps_reduce_motion），避免刷新闪白/闪动效 */
+(function () {
+  try {
+    var de = document.documentElement;
+    var themeMode = '';
+    try { themeMode = localStorage.getItem('ps_theme_mode') || ''; } catch (e) {}
+    if (themeMode !== 'light' && themeMode !== 'dark' && themeMode !== 'auto') {
+      try {
+        var nativeTheme = (window.PhotoSorterAndroid
+          && typeof window.PhotoSorterAndroid.getPref === 'function')
+          ? String(window.PhotoSorterAndroid.getPref('ps_theme_mode') || '') : '';
+        if (nativeTheme === 'light' || nativeTheme === 'dark' || nativeTheme === 'auto') {
+          themeMode = nativeTheme;
+        }
+      } catch (e) {}
+    }
+    if (themeMode !== 'light' && themeMode !== 'dark') themeMode = 'auto';
+    var dark = false;
+    try { dark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches; } catch (e) {}
+    de.setAttribute('data-theme', (themeMode === 'dark' || (themeMode === 'auto' && dark)) ? 'dark' : 'light');
+  } catch (e) {}
+  try {
+    var raw = null;
+    try { raw = localStorage.getItem('ps_reduce_motion'); } catch (e) {}
+    var sys = false;
+    try { sys = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches); } catch (e) {}
+    var reduce = raw === '1' || (raw !== '0' && sys);
+    var de2 = document.documentElement;
+    if (reduce) {
+      de2.classList.add('ps-reduce-motion');
+      de2.setAttribute('data-reduce-motion', '1');
+    }
+    if (raw === '0') de2.classList.add('ps-force-motion');
+  } catch (e) {}
+})();
+</script>
 <link rel="stylesheet" href="style.css">
 <link rel="stylesheet" href="mobile.css">
 </head>
@@ -17,56 +53,70 @@
 
   <header class="topbar">
     <div class="topbar-row">
-      <div class="brand glass-pill">
+      <div class="brand glass-pill glass">
         <div class="brand-mark" aria-hidden="true">
           <svg viewBox="0 0 24 24"><path d="M4 5.5A1.5 1.5 0 0 1 5.5 4h13A1.5 1.5 0 0 1 20 5.5v13A1.5 1.5 0 0 1 18.5 20h-13A1.5 1.5 0 0 1 4 18.5v-13Zm2 9.1 3.4-3.6 2.7 2.8 2.2-2.4L18 16H6v-1.4Z"/></svg>
         </div>
         <div class="brand-text">
           <h1>照片筛选器</h1>
-          <span id="app-version">v1.3.0</span>
+          <span id="app-version">v1.4.0</span>
         </div>
       </div>
 
       <button class="pill-btn dark feed-btn" id="btn-feed" type="button"
-              title="投喂图库：拖拽照片/视频/文件夹到这里，或点开弹窗选文件、选文件夹，都按原格式复制进「未分类」">投喂图库</button>
+              title="📥 投喂进未分类：零散照片/视频或待整理文件夹按原格式复制进「未分类」（保留 SHA-256 去重与元数据入账）">📥 投喂进未分类</button>
+      <button class="pill-btn feed-btn feed-btn-gallery" id="btn-import-library" type="button"
+              title="🗂️ 导入文件夹成图库：把已分好类的文件夹直接复制到图库根目录，保留原有子目录层级（如 旅行/京都）并立即生成对应一级/多级图库">🗂️ 导入文件夹成图库</button>
 
-      <div class="actions-pill glass-pill">
-        <button class="pill-btn dark" id="btn-start-classify" type="button" title="把当前文件夹变成单张快捷分类模式（主画布默认从「未分类」开始）">开始分类</button>
-        <button class="pill-btn" id="btn-add-category" type="button">添加分类</button>
+      <div class="actions-pill glass-pill glass">
         <button class="pill-btn" id="btn-multiselect" type="button" aria-pressed="false">多选</button>
-        <button class="pill-btn" id="btn-select-all" type="button" title="选中当前视图已加载的筛选结果（不会自动加载未翻页的剩余项）">全选</button>
+        <button class="pill-btn hidden" id="btn-select-all" type="button" title="选中当前视图已加载的筛选结果（不会自动加载未翻页的剩余项）">全选</button>
         <button class="pill-btn danger" id="btn-delete-selected" type="button" disabled>删除</button>
         <button class="pill-btn" id="btn-classify-selected" type="button" disabled title="把勾选的照片/视频批量归类">分类</button>
-        <button class="pill-btn" id="btn-favorite-selected" type="button" disabled title="复制到收藏夹（原照片保留）">复制到收藏夹</button>
-        <button class="pill-btn" id="btn-settings" type="button" title="图库路径 / 分类 / 子图库 / 自定义快捷键设置">设置</button>
+        <button class="pill-btn" id="btn-settings" type="button" data-opens-settings="1" title="外观与动效 / 图库与扫描 / 支持与联系作者">⚙ 设置</button>
       </div>
     </div>
     <div class="topbar-foot">
       <span class="heartbeat" id="heartbeat"><i class="dot"></i><span id="hb-text">正在连接本地服务…</span></span>
       <span class="mobile-pair hidden" id="mobile-pair" title="手机端「照片筛选器」里输入配对码和密码即可连上这台电脑（局域网优先，外网 P2P 直连）">
         <b>手机连接</b>
-        <span>配对码 <b id="mp-code">—</b></span>
-        <button class="pill-btn small" id="mp-copy-code" type="button" title="复制配对码">复制</button>
-        <span>密码 <b id="mp-pin">—</b></span>
-        <button class="pill-btn small" id="mp-copy-pin" type="button" title="复制密码">复制</button>
+        <span class="mp-secret-group">
+          <span class="mp-secret-label">配对码</span>
+          <b id="mp-code">—</b>
+          <button class="secret-toggle mp-secret-toggle" id="mp-toggle-code" type="button" aria-label="显示配对码" aria-pressed="false" title="显示配对码"><span class="secret-toggle-ico" aria-hidden="true">👁</span><span class="secret-toggle-text">显示</span></button>
+          <button class="pill-btn small" id="mp-copy-code" type="button" title="复制配对码">复制</button>
+        </span>
+        <span class="mp-secret-group">
+          <span class="mp-secret-label">密码</span>
+          <b id="mp-pin">—</b>
+          <button class="secret-toggle mp-secret-toggle" id="mp-toggle-pin" type="button" aria-label="显示密码" aria-pressed="false" title="显示密码"><span class="secret-toggle-ico" aria-hidden="true">👁</span><span class="secret-toggle-text">显示</span></button>
+          <button class="pill-btn small" id="mp-copy-pin" type="button" title="复制密码">复制</button>
+          <button class="pill-btn small" id="mp-edit-pin" type="button" title="修改 / 设置 6 位 PIN">修改 PIN</button>
+        </span>
         <span class="mp-state" id="mp-state">等待手机连接</span>
       </span>
-      <span class="hint">左键进入下一级 · 右键可重命名分类/子图库/照片/视频 · 顶栏「投喂图库」把外部照片/视频收进「未分类」 · 快捷键只在「开始分类」里生效</span>
+      <span class="hint">左键进入下一级 · 右键可重命名分类/子图库/照片/视频 · 顶栏「📥 投喂进未分类」收零散文件 · 「🗂️ 导入文件夹成图库」保留原层级生成图库 · 快捷键只在「开始分类」里生效</span>
     </div>
   </header>
 
   <main class="stage">
 
-    <!-- 没有图库 -->
-    <section class="view view-scroll" id="view-empty">
+    <!-- Item 114：启动连接中极简占位（默认显示；/api/state 返回后由 boot() 切到卡片或空态，避免先闪 onboarding） -->
+    <section class="view view-scroll boot-view" id="view-boot" aria-live="polite">
+      <div class="boot-bar"><span class="boot-dot" aria-hidden="true">●</span> <span class="boot-label">连接中</span></div>
+    </section>
+
+    <!-- 没有图库（默认 hidden：只有 /api/state 明确返回无图库后由 showEmpty() 显示） -->
+    <section class="view view-scroll" id="view-empty" hidden>
       <div class="hero">
         <div class="hero-art" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
         <h2>先选一个照片图库</h2>
-        <p>选好文件夹后，主画布会按「时间分类 / 未分类 / 分类 / 回收站」铺成卡片。<br>
+        <p>选好文件夹后，主画布会按「虚拟图库 / 未分类 / 分类 / 回收站」铺成卡片。<br>
            分拣只移动文件、不覆盖同名照片；删除只是进内置回收站，随时能还原。</p>
         <div class="hero-actions">
           <button class="btn primary big" id="hero-pick" type="button">选择图库</button>
-          <button class="btn primary big" id="hero-feed" type="button">投喂图库</button>
+          <button class="btn primary big" id="hero-feed" type="button">📥 投喂进未分类</button>
+          <button class="btn ghost big" id="hero-import-library" type="button">🗂️ 导入文件夹成图库</button>
           <button class="btn primary big" id="hero-start-classify" type="button">开始分类</button>
           <button class="btn ghost big" id="hero-manual" type="button">手动输入路径</button>
         </div>
@@ -79,19 +129,35 @@
       <div class="view-head">
         <div class="view-titles">
           <h2>我的图库</h2>
-          <p id="cards-sub">左键进入下一级 · 右键更多操作 · 顶部可添加分类/多选删除</p>
+          <p id="cards-sub">点按卡片进入下一级 · 点「＋ 创建图库」新建 · 多选可批量删除/归类</p>
         </div>
         <div class="view-actions">
-          <button class="btn ghost" id="btn-refresh" type="button" title="外部新增/删除照片后点一下">重新扫描</button>
+          <button class="btn primary mobile-only" id="btn-mobile-create-lib" type="button" title="在根视图创建一级图库">＋ 创建图库</button>
+          <button class="btn ghost mobile-only" id="btn-mobile-import" type="button" title="从手机选照片/视频直接导入「未分类」">📥 导入照片</button>
+          <button class="btn ghost mobile-only" id="btn-mobile-feed" type="button" title="从外部复制照片/视频进「未分类」">📥 投喂进未分类</button>
+          <div class="view-action-pair" id="cards-action-pair">
+            <button class="btn primary desktop-only" id="btn-start-classify" type="button" title="开始分类：主画布默认分拣「未分类」照片">▶ 开始分类</button>
+            <button class="btn ghost desktop-only" id="btn-add-category" type="button" title="创建新图库（数量不限，目录自动安全创建）">＋ 创建图库</button>
+          </div>
         </div>
       </div>
+      <!-- Item 113+114：手机端首页显眼「📷 相册备份」入口卡片（不用进设置；桌面隐藏） -->
+      <button type="button" class="backup-home-card mobile-only" id="mobile-home-backup-entry"
+              data-open-backup="1" aria-label="相册备份">
+        <span class="backup-home-ico" aria-hidden="true">📷</span>
+        <span class="backup-home-main">
+          <b>相册备份</b>
+          <span class="backup-home-status" id="home-backup-status">未开启自动备份 · 点击一键备份或选相册</span>
+        </span>
+        <span class="backup-home-cta" aria-hidden="true">一键备份 / 选相册 ›</span>
+      </button>
       <div class="card-grid" id="card-grid"></div>
     </section>
 
     <!-- 目录层级浏览 -->
     <section class="view view-scroll hidden" id="view-browse">
       <div class="view-head">
-        <button class="btn ghost" id="browse-back" type="button">← 返回</button>
+        <button class="btn ghost desktop-back-pill" id="browse-back" type="button">← 返回</button>
         <div class="view-titles">
           <h2 id="browse-title">文件夹</h2>
           <p id="browse-sub"></p>
@@ -102,48 +168,26 @@
             <button type="button" class="media-filter-btn" data-media="image" aria-pressed="false">仅图片</button>
             <button type="button" class="media-filter-btn" data-media="video" aria-pressed="false">仅视频</button>
           </div>
-          <button class="btn ghost hidden" id="btn-add-subalbum" type="button">添加子图库</button>
-          <button class="btn primary" id="btn-browse-sort" type="button">开始分类</button>
+          <button class="btn ghost mobile-only" id="btn-browse-import" type="button" title="从手机选照片/视频直接导入当前图库">📥 导入照片</button>
+          <div class="view-action-pair" id="browse-action-pair">
+            <button class="btn primary" id="btn-browse-sort" type="button" title="只分拣当前这个图库的照片">▶ 开始分类</button>
+            <button class="btn ghost hidden" id="btn-add-subalbum" type="button" title="只在当前图库下创建子图库（自动锁定当前父路径）">＋ 添加子图库</button>
+          </div>
         </div>
       </div>
       <div class="card-grid subdir-grid" id="browse-dirs"></div>
       <div class="photo-grid" id="browse-photos"></div>
       <div class="empty hidden" id="browse-empty">
         <h3 id="browse-empty-title">这个文件夹还是空的</h3>
-        <p id="browse-empty-text">照片/视频放进图库后点右上角「重新扫描」；也可以点「开始分类」一张张挑进图库。</p>
+        <p id="browse-empty-text">照片/视频用「📥 投喂进未分类」或「🗂️ 导入文件夹成图库」放进来；也可以点右上角「▶ 开始分类」一张张挑进图库。</p>
       </div>
       <div class="load-more hidden" id="browse-more"><button class="btn ghost" type="button">加载更多</button></div>
-    </section>
-
-    <!-- 时间分类：手机相册式全部预览 -->
-    <section class="view view-scroll hidden" id="view-timeline">
-      <div class="view-head">
-        <button class="btn ghost" id="timeline-back" type="button">← 返回我的图库</button>
-        <div class="view-titles">
-          <h2>时间分类</h2>
-          <p id="timeline-sub">按文件最后修改时间（mtime）倒序 · 全部照片 · 只预览，不动原文件</p>
-        </div>
-        <div class="view-actions">
-          <div class="media-filter" role="group" aria-label="媒体过滤">
-            <button type="button" class="media-filter-btn is-active" data-media="all" aria-pressed="true">全部</button>
-            <button type="button" class="media-filter-btn" data-media="image" aria-pressed="false">仅图片</button>
-            <button type="button" class="media-filter-btn" data-media="video" aria-pressed="false">仅视频</button>
-          </div>
-          <span class="count-pill" id="timeline-count"></span>
-        </div>
-      </div>
-      <div class="timeline" id="timeline"></div>
-      <div class="empty hidden" id="timeline-empty">
-        <h3 id="timeline-empty-title">这个图库里还没有照片或视频</h3>
-        <p id="timeline-empty-text">支持图片 .jpg / .jpeg / .png / .webp / .gif / .bmp，视频 .mp4 / .mov / .mkv / .avi / .webm / .m4v。</p>
-      </div>
-      <div class="load-more hidden" id="timeline-more"><button class="btn ghost" type="button">加载更多</button></div>
     </section>
 
     <!-- 未分类照片网格：先框选批量分类，再进大图分拣 -->
     <section class="view view-scroll hidden" id="view-unclassified">
       <div class="view-head">
-        <button class="btn ghost" id="unclassified-back" type="button">← 返回我的图库</button>
+        <button class="btn ghost desktop-back-pill" id="unclassified-back" type="button">← 返回我的图库</button>
         <div class="view-titles">
           <h2>未分类</h2>
           <p id="unclassified-sub">没有放进任何分类的照片</p>
@@ -154,13 +198,13 @@
             <button type="button" class="media-filter-btn" data-media="image" aria-pressed="false">仅图片</button>
             <button type="button" class="media-filter-btn" data-media="video" aria-pressed="false">仅视频</button>
           </div>
-          <button class="btn primary" id="btn-unclassified-sort" type="button">开始分类</button>
+          <button class="btn primary" id="btn-unclassified-sort" type="button" title="只分拣「未分类」照片">▶ 开始分类</button>
         </div>
       </div>
       <div class="photo-grid" id="unclassified-grid"></div>
       <div class="empty hidden" id="unclassified-empty">
         <h3 id="unclassified-empty-title">没有未分类照片了</h3>
-        <p id="unclassified-empty-text">新照片/视频直接丢进图库（别放进分类子目录），点右上角「重新扫描」就能扫出来。</p>
+        <p id="unclassified-empty-text">新照片/视频用「📥 投喂进未分类」放进来，或点 ⚙ 设置里的「扫描」就能扫出来。</p>
       </div>
       <div class="load-more hidden" id="unclassified-more"><button class="btn ghost" type="button">加载更多</button></div>
     </section>
@@ -168,7 +212,7 @@
     <!-- 收藏夹照片网格：收藏 = 复制进来，原图留在原地 -->
     <section class="view view-scroll hidden" id="view-favorites">
       <div class="view-head">
-        <button class="btn ghost" id="favorites-back" type="button">← 返回我的图库</button>
+        <button class="btn ghost desktop-back-pill" id="favorites-back" type="button">← 返回我的图库</button>
         <div class="view-titles">
           <h2>收藏夹</h2>
           <p id="favorites-sub">复制进来的照片 · 原照片保留在原处</p>
@@ -179,7 +223,7 @@
             <button type="button" class="media-filter-btn" data-media="image" aria-pressed="false">仅图片</button>
             <button type="button" class="media-filter-btn" data-media="video" aria-pressed="false">仅视频</button>
           </div>
-          <button class="btn primary" id="btn-favorites-sort" type="button">开始分类</button>
+          <button class="btn primary" id="btn-favorites-sort" type="button" title="只分拣收藏夹照片">▶ 开始分类</button>
         </div>
       </div>
       <div class="photo-grid" id="favorites-grid"></div>
@@ -190,12 +234,64 @@
       <div class="load-more hidden" id="favorites-more"><button class="btn ghost" type="button">加载更多</button></div>
     </section>
 
+    <!-- 虚拟图库：按时间 / 来源 / 相机 / 地点虚拟筛选（只查询，不移动原文件） -->
+    <section class="view view-scroll hidden" id="view-vlibrary">
+      <div class="view-head">
+        <button class="btn ghost desktop-back-pill" id="vlib-back" type="button">← 返回我的图库</button>
+        <div class="view-titles">
+          <h2 id="vlib-title">虚拟图库</h2>
+          <p id="vlib-sub">按时间 / 来源 / 相机 / 地点筛选，不移动原文件</p>
+          <nav class="vlib-crumbs" id="vlib-crumbs" aria-label="虚拟图库层级"></nav>
+        </div>
+        <div class="view-actions">
+          <span class="count-pill" id="vlib-count"></span>
+        </div>
+      </div>
+      <div class="ps-segmented vlib-segments" role="tablist" aria-label="虚拟图库维度" id="vlib-segments">
+        <button type="button" data-vlib-facet="time" class="is-active">时间</button>
+        <button type="button" data-vlib-facet="source">来源</button>
+        <button type="button" data-vlib-facet="camera">相机</button>
+        <button type="button" data-vlib-facet="location">地点</button>
+      </div>
+      <!-- 时间维度：复用原 #view-timeline 的时间线内容与渲染函数（ID/类名保持不变） -->
+      <div id="view-timeline" class="vlib-time-panel hidden">
+        <div class="vlib-time-toolbar">
+          <div class="media-filter" role="group" aria-label="媒体过滤">
+            <button type="button" class="media-filter-btn is-active" data-media="all" aria-pressed="true">全部</button>
+            <button type="button" class="media-filter-btn" data-media="image" aria-pressed="false">仅图片</button>
+            <button type="button" class="media-filter-btn" data-media="video" aria-pressed="false">仅视频</button>
+          </div>
+          <span class="count-pill" id="timeline-count"></span>
+          <button class="btn primary" id="btn-timeline-sort" type="button" title="从时间维度开始单张快筛（时间库仅复制，不改原文件）">▶ 开始分类</button>
+        </div>
+        <div class="timeline" id="timeline"></div>
+        <div class="empty hidden" id="timeline-empty">
+          <h3 id="timeline-empty-title">这个图库里还没有照片或视频</h3>
+          <p id="timeline-empty-text">支持图片 .jpg / .jpeg / .png / .webp / .gif / .bmp，视频 .mp4 / .mov / .mkv / .avi / .webm / .m4v。</p>
+        </div>
+        <div class="load-more hidden" id="timeline-more"><button class="btn ghost" type="button">加载更多</button></div>
+      </div>
+      <div class="vlib-facet-grid" id="vlib-facets"></div>
+      <div class="vlib-state" id="vlib-state" hidden>
+        <div class="vlib-state-card">
+          <h3 id="vlib-state-title">正在读取元数据…</h3>
+          <p id="vlib-state-text">正在从后端读取时间 / 来源 / 相机 / 地点信息</p>
+        </div>
+      </div>
+      <div id="vlib-photos" class="photo-grid hidden"></div>
+      <div class="empty hidden" id="vlib-empty">
+        <h3 id="vlib-empty-title">暂无元数据，升级后端或点 ⚙ 设置里的「扫描」后可用</h3>
+        <p id="vlib-empty-text">暂无元数据，升级后端或点 ⚙ 设置里的「扫描」后可用</p>
+      </div>
+    </section>
+
     <!-- 大图分拣页 -->
     <section class="view hidden" id="view-sort">
       <div class="sort-top">
         <button class="btn ghost" id="sort-back" type="button">← 返回</button>
+        <span class="sort-title" id="sort-title"></span>
         <div class="hotkey-slots" id="hotkey-slots" aria-label="自定义快捷键槽位"></div>
-        <button class="btn orange" id="btn-hotkey-settings" type="button">快捷键 / 图库设置</button>
+        <button class="btn primary small sort-bind-hotkeys-btn" id="btn-sort-bind-hotkeys" type="button" title="绑定分类快捷键">⌨️ 绑定快捷键</button>
       </div>
 
       <div class="sort-mode-bar" id="sort-mode-bar">
@@ -205,6 +301,7 @@
           <button type="button" data-mode="move">移动到图库</button>
           <button type="button" data-mode="copy">复制到图库</button>
         </div>
+        <button class="btn ghost small hidden" id="btn-sort-restart" type="button" title="清除上次分类断点，从第一张重新开始">⏮ 从头开始</button>
         <button class="btn ghost small" id="btn-sort-favorite" type="button" title="复制当前照片到收藏夹（原照片保留）">收藏（复制）</button>
       </div>
 
@@ -221,7 +318,9 @@
         </div>
       </div>
 
-      <div class="filmstrip-bar">
+      <div class="mobile-quick-buttons hidden" id="mobile-quick-buttons" role="toolbar" aria-label="快捷分类按钮（5 个可自定义绑定）"></div>
+
+      <div class="filmstrip-bar glass">
         <div class="filmstrip" id="filmstrip" aria-label="连续缩略图预览条"></div>
         <div class="sort-hint">
           <span id="sort-hint-keys">1–9,0 归类</span> · <kbd>Delete</kbd> 回收站 ·
@@ -234,7 +333,7 @@
     <!-- 回收站 -->
     <section class="view view-scroll hidden" id="view-trash">
       <div class="view-head">
-        <button class="btn ghost" id="trash-back" type="button">← 返回我的图库</button>
+        <button class="btn ghost desktop-back-pill" id="trash-back" type="button">← 返回我的图库</button>
         <div class="view-titles">
           <h2>回收站</h2>
           <p id="trash-sub">删除只是移进这里 · 到期前随时还原 · 清理必须手动确认</p>
@@ -318,7 +417,7 @@
 <div class="modal hidden" id="classify-modal">
   <div class="modal-backdrop" data-classify-cancel="1"></div>
   <div class="modal-card wide" role="dialog" aria-modal="true">
-    <h3>批量归类</h3>
+    <h3 id="classify-title">批量归类</h3>
     <p class="muted" id="classify-text"></p>
     <div class="mode-switch" id="classify-mode-switch"></div>
     <div class="classify-grid" id="classify-grid"></div>
@@ -340,8 +439,10 @@
   </button>
   <button type="button" role="menuitem" data-action="favorite">收藏（复制移入收藏夹）</button>
   <button type="button" role="menuitem" data-action="rename">重命名</button>
+  <button type="button" role="menuitem" data-action="cover" class="hidden">🖼️ 设为封面</button>
+  <button type="button" role="menuitem" data-action="info">ⓘ 具体信息</button>
   <button type="button" role="menuitem" class="danger" data-action="delete">删除（移入回收站）</button>
-  <button type="button" role="menuitem" class="ctx-back" data-action="back" title="关闭右键菜单">← 返回</button>
+  <button type="button" role="menuitem" class="ctx-back" data-action="back" title="关闭菜单">← 返回</button>
 </div>
 
 <!-- 分类卡片右键菜单 -->
@@ -350,70 +451,194 @@
   <button type="button" role="menuitem" class="danger" data-action="delete">删除分类</button>
 </div>
 
-<!-- 图库路径 + 快捷键绑定（选中图库直接按键；删除快捷键只解绑，不删文件夹） -->
+<!-- ⚙ 设置（Item 112 只保留 3 块：外观与动效 → 图库与扫描 → 支持与联系作者；连接相关全部收进「📱 手机连接」，快捷键绑定只在「开始分类」） -->
 <div class="modal hidden" id="hotkey-modal">
-  <div class="modal-backdrop" data-hotkey-cancel="1"></div>
-  <div class="modal-card wide" role="dialog" aria-modal="true">
-    <h3>图库路径与快捷键绑定</h3>
-    <p class="muted">点一行图库（分类 / 子图库）选中它，然后<b>直接按下键盘快捷键</b>就能绑定
-      （支持 <b>1–9,0 / Q,W,E…</b> 单键，或 <b>Ctrl+1 / Alt+1 / Shift+A</b> 组合键）；
-      系统导航键 <b>A / D / ← / → / Delete / Backspace / Esc / F</b> 不能裸绑，冲突会当场提示。
-      <b>「删除快捷键」只解除绑定，绝不会删除文件夹或照片。</b>
-      新建分类用主画布「＋ 添加分类」，新建子图库用文件夹里的「添加子图库」。</p>
-    <div class="hotkey-lib">
-      <div class="hotkey-lib-head">
-        <span class="muted">当前图库：<b id="hotkey-lib-path">未选择</b></span>
-        <button class="btn ghost small" id="hotkey-pick-library" type="button">换图库…</button>
-      </div>
-      <div class="lib-path-field">
-        <label class="lib-path-label" for="library-path">图片路径</label>
-        <div class="lib-path-input">
-          <input id="library-path" type="text" spellcheck="false" autocomplete="off"
-                 placeholder="粘贴图库文件夹路径，如 D:\照片">
+  <div class="modal-backdrop" data-settings-cancel="1"></div>
+  <div class="modal-card wide" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+    <h3 id="settings-title">⚙ 设置</h3>
+    <div class="hk-modal-body" id="hk-modal-body">
+      <section class="settings-group" aria-label="外观与动效">
+        <div class="settings-group-title">外观与动效</div>
+        <div class="settings-group-card">
+          <div class="settings-row settings-row-stack">
+            <div class="settings-row-main">
+              <b>主题颜色</b>
+              <span>跟随系统（默认）· 浅色 · 深色黑色界面</span>
+            </div>
+            <div class="ps-segmented" role="radiogroup" aria-label="主题颜色">
+              <button type="button" data-theme-mode="auto">跟随系统</button>
+              <button type="button" data-theme-mode="light">浅色</button>
+              <button type="button" data-theme-mode="dark">深色</button>
+            </div>
+          </div>
+          <div class="settings-row settings-toggle-row">
+            <div class="settings-row-main settings-toggle-text">
+              <b>减少动效</b>
+              <span>开启后减少玻璃模糊、阴影、飞入与缩放动效（低配机型更流畅）；功能完整，可随时切换。</span>
+            </div>
+            <label class="ps-switch" title="减少动效">
+              <input type="checkbox" id="motion-reduce-toggle" data-motion-toggle role="switch" aria-label="减少动效">
+              <span class="ps-switch-track" aria-hidden="true"><span class="ps-switch-thumb"></span></span>
+            </label>
+          </div>
         </div>
-        <button class="btn primary small" id="btn-open-library" type="button">打开</button>
-        <button class="btn ghost small" id="btn-pick-library" type="button">选择…</button>
-      </div>
-      <p class="tiny lib-path-tip">换图库会重扫目录并清空撤回栈，下面列表按新图库刷新；照片、分类与回收站都留在原目录里。</p>
-      <div class="hk-import-row">
-        <button class="btn ghost small" id="btn-import-last-categories" type="button"
-                title="把上一次保存的分类配置导入当前图库（当前图库还没有分类时可用）">导入上次分类配置</button>
-        <span class="tiny" id="hotkey-import-tip"></span>
-      </div>
+      </section>
+
+      <section class="settings-group" aria-label="图库与扫描">
+        <div class="settings-group-title">图库与扫描</div>
+        <div class="settings-group-card settings-group-hotkey">
+          <div class="lib-path-row" id="settings-lib-row">
+            <b class="lib-path-text" id="hotkey-lib-path" title="当前图库路径">未选择</b>
+            <button class="btn primary small" id="btn-pick-library" type="button" title="选择图库文件夹">选择</button>
+            <button class="btn ghost small" id="btn-settings-refresh" type="button" title="重新扫描当前图库">扫描</button>
+          </div>
+          <div class="settings-row settings-toggle-row startup-toggle-row">
+            <div class="settings-row-main settings-toggle-text">
+              <b>开机自启</b>
+              <span>登录 Windows 后自动在后台启动照片筛选器（当前用户启动项，可随时关闭）</span>
+            </div>
+            <label class="ps-switch" title="开机自启">
+              <input type="checkbox" id="autostart-toggle" role="switch" aria-label="开机自启">
+              <span class="ps-switch-track" aria-hidden="true"><span class="ps-switch-thumb"></span></span>
+            </label>
+          </div>
+          <div class="settings-row settings-toggle-row startup-toggle-row">
+            <div class="settings-row-main settings-toggle-text">
+              <b>后台静默启动（仅托盘驻留不弹窗）</b>
+              <span>开机自启时只在系统托盘驻留，不弹出主窗口；单击托盘图标可打开</span>
+            </div>
+            <label class="ps-switch" title="后台静默启动">
+              <input type="checkbox" id="background-start-toggle" role="switch" aria-label="后台静默启动">
+              <span class="ps-switch-track" aria-hidden="true"><span class="ps-switch-thumb"></span></span>
+            </label>
+          </div>
+          <p class="tiny startup-status-note" id="startup-status-note"></p>
+        </div>
+      </section>
+
+      <section class="settings-group" aria-label="支持与联系作者">
+        <div class="settings-group-title">支持与联系作者</div>
+        <div class="settings-group-card">
+          <div class="settings-row support-row" role="button" tabindex="0"
+               data-support-open="https://github.com/kesvin1/photo-sorter"
+               data-support-label="给个 Star / 项目主页">
+            <span class="support-ico" aria-hidden="true">⭐</span>
+            <span class="settings-row-main">
+              <b>给个 Star / 项目主页</b>
+              <span>github.com/kesvin1/photo-sorter</span>
+            </span>
+            <span class="support-actions">
+              <button type="button" class="support-direct-btn"
+                      data-support-direct="https://github.com/kesvin1/photo-sorter"
+                      title="新窗口打开 GitHub 项目主页">直达</button>
+              <button type="button" class="support-copy-btn"
+                      data-support-copy="https://github.com/kesvin1/photo-sorter"
+                      data-support-toast="已复制项目链接">复制</button>
+            </span>
+          </div>
+          <div class="settings-row support-row" role="button" tabindex="0"
+               data-support-open="https://v.douyin.com/k4eGY_6oqoM/"
+               data-support-label="抖音主页">
+            <span class="support-ico" aria-hidden="true">🎵</span>
+            <span class="settings-row-main">
+              <b>抖音主页</b>
+              <span>求个关注、点赞和收藏</span>
+            </span>
+            <span class="support-actions">
+              <button type="button" class="support-direct-btn"
+                      data-support-direct="https://v.douyin.com/k4eGY_6oqoM/"
+                      title="新窗口打开抖音主页">直达</button>
+              <button type="button" class="support-copy-btn"
+                      data-support-copy="https://v.douyin.com/k4eGY_6oqoM/"
+                      data-support-toast="已复制抖音链接">复制</button>
+            </span>
+          </div>
+          <div class="settings-row support-row" role="button" tabindex="0"
+               data-support-row-copy="3900956047"
+               data-support-label="QQ 交流">
+            <span class="support-ico" aria-hidden="true">💬</span>
+            <span class="settings-row-main">
+              <b>QQ 交流</b>
+              <span>有什么方案、建议或合作都可以加 QQ</span>
+            </span>
+            <button type="button" class="support-copy-btn"
+                    data-support-copy="3900956047"
+                    data-support-toast="已复制 QQ 号：3900956047">复制</button>
+          </div>
+          <div class="settings-row support-row" role="button" tabindex="0"
+               data-support-sponsor="1"
+               data-support-label="☕ 支持作者（随心赞赏）">
+            <span class="support-ico" aria-hidden="true">☕</span>
+            <span class="settings-row-main">
+              <b>支持作者（随心赞赏）</b>
+              <span>觉得好用欢迎随心支持，金额不限</span>
+            </span>
+            <span class="settings-arrow" aria-hidden="true">›</span>
+          </div>
+        </div>
+      </section>
     </div>
-    <p class="hk-hint" id="hotkey-hint">点一行图库选中它，然后直接按下键盘快捷键就能绑定。</p>
-    <div class="hotkey-rows" id="hotkey-rows"></div>
-    <p class="form-error" id="hotkey-error"></p>
     <div class="modal-actions">
       <div class="spacer"></div>
-      <button class="btn ghost" id="hotkey-cancel" type="button">取消</button>
-      <button class="btn primary" id="hotkey-save" type="button">保存</button>
+      <button class="btn primary" id="hotkey-cancel" type="button">完成</button>
     </div>
   </div>
 </div>
 
-<!-- 投喂图库 -->
-<div class="modal hidden" id="feed-modal">
+<!-- 独立快捷键绑定弹窗（只从「开始分类」的快捷键栏打开；不混入设置项） -->
+<div class="modal hidden" id="hotkey-bind-modal">
+  <div class="modal-backdrop" data-hotkey-cancel="1"></div>
+  <div class="modal-card wide" role="dialog" aria-modal="true" aria-labelledby="hotkey-bind-title">
+    <h3 id="hotkey-bind-title">绑定分类快捷键</h3>
+    <div class="hk-modal-body" id="hotkey-bind-body">
+      <div class="hk-topline">
+        <p class="hk-brief" id="hk-brief">点选卡片后按下快捷键即可绑定</p>
+        <button type="button" class="hk-help-btn" id="hk-help-btn" aria-expanded="false" aria-controls="hk-rules" title="查看完整绑定规则">?</button>
+      </div>
+      <div class="hk-rules hidden" id="hk-rules">
+        点选动作/分类卡片后，直接按键盘快捷键即可绑定（支持 <b>1–9,0 / Q,W,E…</b> 单键，或
+        <b>Ctrl+1 / Alt+1 / Shift+A</b> 组合键）；带「子图库」的卡片点进去会展开平铺子卡片，顶部变成面包屑。
+        系统导航键 <b>A / D / ← / → / Delete / Backspace / Esc / F</b> 不能裸绑，冲突会当场提示。
+        <b>「删除快捷键」只解除绑定，绝不会删除文件夹或照片。</b>
+      </div>
+      <div class="hk-actions" id="hotkey-actions" aria-label="动作快捷键卡片"></div>
+      <nav class="hk-breadcrumb" id="hk-breadcrumb" aria-label="当前分类层级"></nav>
+      <div class="hotkey-rows" id="hotkey-rows"></div>
+      <p class="form-error" id="hotkey-error"></p>
+    </div>
+    <div class="modal-actions">
+      <div class="spacer"></div>
+      <button class="btn ghost" id="hotkey-bind-cancel" type="button">取消</button>
+      <button class="btn primary" id="hotkey-save" type="button">完成</button>
+    </div>
+  </div>
+</div>
+
+<!-- 投喂/导入：两条清晰入口（📥 投喂进未分类 vs 🗂️ 导入文件夹成图库） -->
+<div class="modal hidden" id="feed-modal" data-feed-mode="unclassified">
   <div class="modal-backdrop" data-feed-cancel="1"></div>
   <div class="modal-card wide" role="dialog" aria-modal="true">
-    <h3>投喂图库</h3>
-    <p class="muted">照片和视频都会按<b>原格式、原扩展名、原修改时间</b>复制进当前图库的
-      <code>未分类</code> 文件夹（同名自动加序号，绝不覆盖）；投喂后自动重扫，
-      立刻出现在「时间分类」和「未分类」里。非图片/视频或损坏文件会如实跳过。</p>
+    <h3 id="feed-title">📥 投喂进未分类</h3>
+    <div class="feed-mode-tabs" id="feed-mode-tabs" role="tablist" aria-label="投喂方式">
+      <button type="button" class="feed-mode-tab is-active" id="feed-mode-unclassified" data-feed-mode="unclassified" role="tab" aria-selected="true">📥 投喂进未分类</button>
+      <button type="button" class="feed-mode-tab" id="feed-mode-gallery" data-feed-mode="gallery" role="tab" aria-selected="false">🗂️ 导入文件夹成图库</button>
+    </div>
+    <p class="muted" id="feed-desc">零散照片/视频或待整理文件夹都会按<b>原格式、原扩展名、原修改时间</b>复制进当前图库的
+      <code>未分类</code> 文件夹（同名自动加序号，绝不覆盖；相同内容按 SHA-256 自动跳过并写入元数据账本）；投喂后自动重扫，立刻出现在「虚拟图库」和「未分类」里。非图片/视频或损坏文件会如实跳过。</p>
     <div class="feed-drop" id="feed-drop">
-      <b>把照片、视频或整个文件夹拖到这里</b>
-      <span>也可以点下面的按钮选择；文件夹可保留子目录结构</span>
+      <b id="feed-drop-title">把照片、视频或待整理的整个文件夹拖到这里</b>
+      <span id="feed-drop-sub">全部进入「未分类」；零散文件请用这里</span>
     </div>
     <div class="feed-buttons">
       <button class="btn ghost" id="btn-feed-files" type="button">选择照片/视频文件…</button>
-      <button class="btn ghost" id="btn-feed-folder" type="button">选择整个文件夹…</button>
+      <button class="btn ghost" id="btn-feed-folder" type="button">选择待整理的整个文件夹…</button>
       <label class="feed-check"><input type="checkbox" id="feed-keep-structure" checked> 保留子目录结构</label>
     </div>
     <input type="file" id="feed-file-input" accept=".jpg,.jpeg,.png,.webp,.gif,.bmp,.mp4,.mov,.mkv,.avi,.webm,.m4v,image/*,video/*" multiple hidden>
     <input type="file" id="feed-dir-input" webkitdirectory multiple hidden>
     <div class="feed-manual">
       <input id="feed-path-input" type="text" spellcheck="false" autocomplete="off"
-             placeholder="或粘贴本机文件夹路径（服务器直接复制，适合大批量）">
+             placeholder="或粘贴本机文件夹路径（服务器直接复制进「未分类」，适合大批量）">
       <button class="btn primary small" id="btn-feed-path" type="button">添加这个文件夹</button>
     </div>
     <div class="feed-progress hidden" id="feed-progress"><div class="feed-bar"><i id="feed-bar-fill"></i></div><span id="feed-status">准备中…</span></div>
@@ -421,6 +646,32 @@
     <div class="modal-actions">
       <div class="spacer"></div>
       <button class="btn ghost" id="feed-close" type="button">关闭</button>
+    </div>
+  </div>
+</div>
+
+<!-- 离线二维码弹层：下载手机版（Release latest）/ 局域网打开手机版（Item 107） -->
+<div class="modal hidden" id="qr-modal">
+  <div class="modal-backdrop" data-qr-cancel="1"></div>
+  <div class="modal-card qr-card" role="dialog" aria-modal="true" aria-labelledby="qr-title">
+    <div class="qr-title-row">
+      <h3 id="qr-title">📱 扫码下载手机版</h3>
+      <span id="qr-title-badge" class="apk-title-badge hidden">当前已安装</span>
+    </div>
+    <!-- Item 108：下载手机版卡片（局域网扫码直传 / 电脑先下载；与「手机连接」弹层共用同一渲染函数） -->
+    <div id="qr-apk-card" class="apk-card-host"></div>
+    <div class="ps-segmented qr-mode" id="qr-mode" role="tablist" aria-label="二维码用途">
+      <button type="button" data-qr-mode="release" class="is-active">下载手机版</button>
+      <button type="button" data-qr-mode="lan">局域网打开 /connect</button>
+    </div>
+    <div class="qr-box"><canvas id="qr-canvas" width="280" height="280" role="img" aria-label="二维码"></canvas></div>
+    <p class="qr-url" id="qr-url"></p>
+    <p class="qr-hint" id="qr-hint">手机扫码前往官方 Release 下载最新安卓安装包 PhotoSorter-mobile.apk</p>
+    <div class="qr-actions">
+      <button type="button" class="btn primary" id="qr-copy-btn">复制链接</button>
+      <a class="btn ghost hidden" id="qr-apk-btn" href="#" target="_blank" rel="noopener">下载安卓 App</a>
+      <div class="spacer"></div>
+      <button type="button" class="btn ghost" id="qr-close-btn">关闭</button>
     </div>
   </div>
 </div>
@@ -441,17 +692,92 @@
     </div>
     <div class="preview-stage">
       <button class="preview-nav prev" id="preview-prev" type="button" aria-label="上一张">‹</button>
-      <img id="preview-img" alt="" draggable="false">
+      <img id="preview-img" alt="" draggable="false" decoding="async">
       <video id="preview-video" class="hidden" controls playsinline preload="metadata" tabindex="0"></video>
       <button class="preview-nav next" id="preview-next" type="button" aria-label="下一张">›</button>
+    </div>
+    <div class="preview-switch-bar mobile-only" id="preview-switch-bar">
+      <button class="btn primary" id="preview-switch-sort" type="button">开始分类</button>
+      <button class="btn ghost" id="preview-switch-quickbind" type="button">自定义图库</button>
     </div>
     <div class="preview-bar">
       <span class="muted" id="preview-mode"></span>
       <div class="preview-actions">
         <button class="btn primary" id="preview-classify" type="button">分类</button>
         <button class="btn ghost" id="preview-favorite" type="button">收藏（复制）</button>
+        <button class="btn ghost" id="preview-rename" type="button">重命名</button>
+        <button class="btn ghost" id="preview-info" type="button">ⓘ 具体信息</button>
+        <button class="btn ghost desktop-preview-action" id="preview-save-as" type="button" title="将当前原图另存到本机">💾 另存为</button>
+        <button class="btn ghost desktop-preview-action" id="preview-reveal" type="button" title="在资源管理器中显示当前原图">📂 打开所在位置</button>
         <button class="btn danger" id="preview-delete" type="button">删除</button>
       </div>
+    </div>
+  </div>
+</div>
+
+<!-- Item 116：照片「ⓘ 具体信息」弹窗 -->
+<div class="modal hidden" id="photo-info-modal">
+  <div class="modal-backdrop" data-photo-info-cancel="1"></div>
+  <div class="modal-card photo-info-card" role="dialog" aria-modal="true" aria-labelledby="photo-info-title">
+    <h3 id="photo-info-title">ⓘ 具体信息</h3>
+    <div class="photo-info-body" id="photo-info-body"></div>
+    <div class="modal-actions">
+      <div class="spacer"></div>
+      <button class="btn ghost" id="photo-info-close" type="button">关闭</button>
+    </div>
+  </div>
+</div>
+
+<!-- Item 112：桌面主页右下角「联系与支持作者」轻量玻璃浮窗（仅主画布展示；点 × 本会话隐藏；设置里仍有兜底入口） -->
+<aside class="support-float hidden" id="support-float" aria-label="联系与支持作者">
+  <button type="button" class="support-float-close" id="support-float-close" aria-label="关闭联系与支持作者" title="关闭（本会话不再显示）">×</button>
+  <div class="support-float-head">
+    <span class="support-float-ico" aria-hidden="true">💙</span>
+    <div class="support-float-titles">
+      <b>联系与支持作者</b>
+      <span class="support-float-sub">好用就点个 Star，或来聊聊</span>
+    </div>
+  </div>
+  <div class="support-float-links">
+    <div class="support-float-row">
+      <a class="support-float-link" id="support-float-github"
+         href="https://github.com/kesvin1/photo-sorter" target="_blank" rel="noopener noreferrer"
+         data-support-open="https://github.com/kesvin1/photo-sorter">⭐ GitHub Star</a>
+      <button type="button" class="support-float-copy" id="support-float-copy-github"
+              data-support-copy="https://github.com/kesvin1/photo-sorter"
+              data-support-toast="已复制项目链接" aria-label="复制 GitHub 链接">复制</button>
+    </div>
+    <div class="support-float-row">
+      <a class="support-float-link" id="support-float-douyin"
+         href="https://v.douyin.com/k4eGY_6oqoM/" target="_blank" rel="noopener noreferrer"
+         data-support-open="https://v.douyin.com/k4eGY_6oqoM/">🎵 抖音主页</a>
+      <button type="button" class="support-float-copy" id="support-float-copy-douyin"
+              data-support-copy="https://v.douyin.com/k4eGY_6oqoM/"
+              data-support-toast="已复制抖音链接" aria-label="复制抖音主页链接">复制</button>
+    </div>
+    <div class="support-float-row support-row" id="support-float-qq-row" role="button" tabindex="0"
+         data-support-row-copy="3900956047" data-support-label="QQ 交流">
+      <span class="support-float-qq" id="support-float-qq">💬 QQ 交流 3900956047</span>
+      <button type="button" class="support-float-copy" id="support-float-copy-qq"
+              data-support-copy="3900956047" data-support-toast="已复制 QQ 号：3900956047"
+              aria-label="复制 QQ 号 3900956047">复制</button>
+    </div>
+  </div>
+  <div class="support-float-foot">
+    <button type="button" class="support-float-sponsor" id="support-float-sponsor"
+            data-support-sponsor="1" title="打开微信赞赏码">☕ 支持作者</button>
+  </div>
+</aside>
+
+<!-- 支持作者（随心赞赏）：收款码区域优先探测 sponsor_qr.png，不存在时无缝降级占位卡 -->
+<div class="modal hidden" id="sponsor-modal">
+  <div class="modal-backdrop" data-sponsor-cancel="1"></div>
+  <div class="modal-card sponsor-card" role="dialog" aria-modal="true" aria-labelledby="sponsor-title">
+    <h3 id="sponsor-title">☕ 支持作者</h3>
+    <p class="sponsor-sub">觉得好用欢迎随心支持，金额不限</p>
+    <div class="sponsor-qr-wrap" id="sponsor-qr-wrap"></div>
+    <div class="modal-actions">
+      <button class="btn ghost" id="sponsor-close" type="button" data-sponsor-close="1">关闭</button>
     </div>
   </div>
 </div>
@@ -462,8 +788,6 @@
   <button type="button" role="menuitem" class="danger" data-action="delete">删除子图库</button>
 </div>
 
-<script src="public_signal.js"></script>
-<script src="qr.js"></script>
 <script src="p2p_client.js"></script>
 <script src="app.js"></script>
 <script src="mobile.js"></script>

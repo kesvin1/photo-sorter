@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-r"""Android 原生加密 UDP 隧道的 Java 端自测。
+r"""Android 原生加密 UDP 隧道的 Java 端自测（Item 90 Part 2）。
 
 
 1. TunnelCrypto 固定跨端互通向量（docs/udp_tunnel_protocol.md §6）用 C:\\Android\\jdk-17 编译运行，
@@ -34,12 +34,13 @@ ROOT = Path(__file__).resolve().parents[1]
 JAVA_SOURCES = [
     "android/app/src/main/java/com/photosorter/mobile/TunnelCrypto.java",
     "android/app/src/main/java/com/photosorter/mobile/MiniJson.java",
+    "android/app/src/main/java/com/photosorter/mobile/BeaconBridge.java",
+    "android/app/src/main/java/com/photosorter/mobile/QrDecoder.java",
     "android/app/src/main/java/com/photosorter/mobile/NativeUdpTunnel.java",
-    "android/app/src/main/java/com/photosorter/mobile/PublicSignalClient.java",
     "android/app/src/main/java/com/photosorter/mobile/LocalTunnelProxy.java",
     "android/tools/TunnelCryptoSelfTest.java",
-    "android/tools/PublicSignalCryptoSelfTest.java",
     "android/tools/TunnelIntegrationSelfTest.java",
+    "android/tools/QrDecoderSelfTest.java",
 ]
 
 THUMBS_BYTES = b"".join(hashlib.sha1(i.to_bytes(4, "big")).digest() for i in range(2048))
@@ -176,7 +177,7 @@ class _QuietServer(ThreadingHTTPServer):
 class _Fixture:
     """真实 Python bridge_server + UdpTunnelHost + 假上游 HTTP。"""
 
-    def __init__(self, code="UDP001", pin="123456"):
+    def __init__(self, code="UDP001", pin="123456", register_code=None):
         self.code = code
         self.pin = pin
         self.secret = "s" * 32
@@ -195,7 +196,8 @@ class _Fixture:
         self.bridge_thread.start()
         req = urllib.request.Request(
             self.bridge_url + "/bridge/register",
-            data=json.dumps({"code": code, "candidates": ["http://127.0.0.1:9/"],
+            data=json.dumps({"code": register_code or code,
+                             "candidates": ["http://127.0.0.1:9/"],
                              "secret": self.secret, "ttl": 120}).encode("utf-8"),
             headers={"Content-Type": "application/json"}, method="POST")
         with urllib.request.urlopen(req, timeout=5) as resp:
@@ -241,6 +243,54 @@ class AndroidJavaTunnelTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         shutil.rmtree(getattr(cls, "tmp", None), ignore_errors=True)
+
+    def test_qr_decoder_models_and_camera_frame(self):
+        """Item 116：纯 Java QrDecoder 能解码版本 1-10/纠错 M 的二维码矩阵与灰度预览帧。"""
+        try:
+            import qrcode
+        except Exception as exc:                                # noqa: BLE001
+            self.skipTest("缺少 Python qrcode 生成器：%s" % exc)
+        work = Path(tempfile.mkdtemp(prefix="ps-qr-", dir=str(self.tmp)))
+        payloads = [
+            "http://192.168.1.10:8795/connect?bridge=https%3A%2F%2Fntfy.sh%2Fphotosorter-v1"
+            "&code=K7M2PQRSTVWXYZ234567#pin=246810",
+            "https://ntfy.sh/photosorter-v1/short",
+            "HELLO WORLD 1234567890",
+            "中文配对测试：照片筛选器",
+        ]
+        for idx, text in enumerate(payloads):
+            qr = qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_M,
+                               box_size=1, border=0)
+            qr.add_data(text.encode("utf-8"))
+            qr.make(fit=True)
+            matrix = qr.get_matrix()
+            dim = len(matrix)
+            matrix_file = work / ("m%d.txt" % idx)
+            lines = [str(dim)] + ["".join("1" if cell else "0" for cell in row)
+                                  for row in matrix]
+            matrix_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            expected_file = work / ("e%d.txt" % idx)
+            expected_file.write_text(text, encoding="utf-8")
+            r = self._run_java("com.photosorter.mobile.QrDecoderSelfTest",
+                               ["matrix", str(matrix_file), str(expected_file)], timeout=30)
+            self.assertEqual(r.returncode, 0, "matrix %d failed: %s %s" % (idx, r.stdout, r.stderr))
+            # 灰度预览帧（模块 8px + 静区 + 轻微噪声）
+            scale, border = 8, 4
+            size = (dim + 2 * border) * scale
+            header = b"P5\n%d %d\n255\n" % (size, size)
+            pixels = bytearray()
+            for y in range(size):
+                my = y // scale - border
+                for x in range(size):
+                    mx = x // scale - border
+                    dark = 0 <= my < dim and 0 <= mx < dim and matrix[my][mx]
+                    pixels.append((20 + (x * 13 + y * 7) % 9) if dark
+                                  else (232 - (x * 5 + y * 11) % 9))
+            pgm_file = work / ("g%d.pgm" % idx)
+            pgm_file.write_bytes(header + bytes(pixels))
+            r2 = self._run_java("com.photosorter.mobile.QrDecoderSelfTest",
+                                ["pgm", str(pgm_file), str(expected_file)], timeout=45)
+            self.assertEqual(r2.returncode, 0, "pgm %d failed: %s %s" % (idx, r2.stdout, r2.stderr))
 
     def _run_java(self, main, args, timeout=45):
         r = subprocess.run(
@@ -382,6 +432,20 @@ class AndroidJavaTunnelTests(unittest.TestCase):
         finally:
             fx.close()
 
+    def test_long_formatted_pair_code_connects(self):
+        """Item 112：Android 原生隧道接受 20 位长配对码（含分块连字符）并规范化后连上。"""
+        chunked = "K7M2P-QRSTV-WXYZ2-34567"
+        fx = _Fixture(code=chunked, register_code=chunked)
+        try:
+            res = self._run_harness(fx, "status", fx.pin, "java-longcode")
+            self.assertTrue(res.get("started"), res)
+            st = res.get("status") or {}
+            self.assertEqual(st.get("state"), "connected",
+                             json.dumps(st, ensure_ascii=False))
+            self.assertTrue(st.get("authOk"))
+        finally:
+            fx.close()
+
     def test_runtime_idle_detection_after_host_stops(self):
         """P2-1：宿主 UDP 断开后 NativeUdpTunnel 靠 3*KEEPALIVE 无回包检测失活并置 failed/断开会话。"""
         import queue
@@ -471,7 +535,7 @@ class AndroidJavaTunnelTests(unittest.TestCase):
             self.assertEqual(st.get("state"), "auth_failed", json.dumps(st, ensure_ascii=False))
             self.assertEqual(int(st.get("status") or 0), 401)
             self.assertEqual(int(st.get("remaining") or -1), 4)
-            self.assertIn("连接密码不正确", st.get("error", ""))
+            self.assertIn("PIN 不正确", st.get("error", ""))
 
             # 2) 正确 PIN 成功（成功会清空失败计数）
             ok = self._run_harness(fx, "status", fx.pin, "java-ok")
@@ -505,25 +569,6 @@ class AndroidJavaTunnelTests(unittest.TestCase):
                              json.dumps(st404, ensure_ascii=False))
             self.assertTrue(st404.get("codeInvalid"))
             self.assertEqual(int(st404.get("status") or 0), 404)
-        finally:
-            fx.close()
-
-    def test_custom_symbol_password_end_to_end(self):
-        """真实 Python UdpTunnelHost + Java TunnelIntegrationSelfTest 使用含符号自定义连接密码直连成功。"""
-        fx = _Fixture(pin="MyCustom#123")
-        try:
-            res = self._run_harness(fx, "full", fx.pin, "java-custom-pass")
-            status = res.get("status") or {}
-            self.assertTrue(res.get("started"), res)
-            self.assertEqual(status.get("state"), "connected",
-                             "自定义连接密码原生 UDP 隧道未连接：%s"
-                             % json.dumps(status, ensure_ascii=False))
-            self.assertTrue(status.get("connected"))
-            self.assertTrue(status.get("authOk"))
-            self.assertGreater(int(res.get("proxyPort") or 0), 0)
-            st = res.get("state") or {}
-            self.assertEqual(st.get("status"), 200)
-            self.assertIn("8530", st.get("text", ""))
         finally:
             fx.close()
 

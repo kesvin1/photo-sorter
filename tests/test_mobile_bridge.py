@@ -193,7 +193,7 @@ IPCONFIG_SAMPLE = (
     "\r\n"
     "   连接特定的 DNS 后缀 . . . . . . . : \r\n"
     "   描述. . . . . . . . . . . . . . . : Rust Wintun Tunnel Tunnel\r\n"
-    "   IPv4 地址 . . . . . . . . . . . . : 172.16.0.5(首选)\r\n"
+    "   IPv4 地址 . . . . . . . . . . . . : 172.16.0.6(首选)\r\n"
     "\r\n"
     "以太网适配器 以太网:\r\n"
     "\r\n"
@@ -220,7 +220,7 @@ class VirtualAdapterAndConcurrencyTests(unittest.TestCase):
         self.assertEqual(len(adapters), 2)
         self.assertEqual(adapters[0]["name"], "未知适配器 vgate0")
         self.assertEqual(adapters[0]["description"], "Rust Wintun Tunnel Tunnel")
-        self.assertIn("172.16.0.5", adapters[0]["addresses"])
+        self.assertIn("172.16.0.6", adapters[0]["addresses"])
         self.assertTrue(lan_access.adapter_is_virtual(adapters[0]))
         self.assertFalse(lan_access.adapter_is_virtual(adapters[1]))
         self.assertEqual(adapters[1]["description"], "Realtek PCIe GbE Family Controller")
@@ -228,33 +228,33 @@ class VirtualAdapterAndConcurrencyTests(unittest.TestCase):
 
     def test_detect_local_addresses_excludes_virtual_when_physical_exists(self):
         adapters = lan_access.parse_ipconfig_adapters(IPCONFIG_SAMPLE)
-        infos = _fake_getaddrinfo(["172.16.0.5", "2001:4860:4ce2:68e1::1002", "192.168.1.10"])
+        infos = _fake_getaddrinfo(["172.16.0.6", "2001:4860:4ce2:68e1::1002", "192.168.1.10"])
         with mock.patch.object(lan_access.socket, "getaddrinfo", return_value=infos), \
                 mock.patch.object(lan_access, "_try_socket_ip", return_value=None):
             entries = lan_access.detect_local_addresses(8795, adapters=adapters)
         hosts = [e["host"] for e in entries]
         self.assertEqual(hosts[0], "192.168.1.10")           # 物理局域网 IPv4 排第一
         self.assertIn("2001:4860:4ce2:68e1::1002", hosts)
-        self.assertNotIn("172.16.0.5", hosts)             # 虚拟网卡地址直接剔除
+        self.assertNotIn("172.16.0.6", hosts)             # 虚拟网卡地址直接剔除
         self.assertEqual([e["kind"] for e in entries], ["lan_ipv4", "global_ipv6"])
 
     def test_detect_local_addresses_virtual_only_falls_back(self):
         adapters = [{"name": "utun8", "description": "Rust Wintun Tunnel Tunnel #2",
-                     "addresses": ["172.16.0.6"]}]
-        infos = _fake_getaddrinfo(["172.16.0.6"])
+                     "addresses": ["172.16.0.7"]}]
+        infos = _fake_getaddrinfo(["172.16.0.7"])
         with mock.patch.object(lan_access.socket, "getaddrinfo", return_value=infos), \
                 mock.patch.object(lan_access, "_try_socket_ip", return_value=None):
             entries = lan_access.detect_local_addresses(8795, adapters=adapters)
-        self.assertEqual([e["host"] for e in entries], ["172.16.0.6"])
+        self.assertEqual([e["host"] for e in entries], ["172.16.0.7"])
         self.assertTrue(entries[0]["virtual"])
 
     def test_detect_local_addresses_without_adapter_info_puts_172_after_ipv6(self):
-        infos = _fake_getaddrinfo(["172.16.0.6", "192.168.1.10", "2001:4860:4ce2:68e1::1002"])
+        infos = _fake_getaddrinfo(["172.16.0.7", "192.168.1.10", "2001:4860:4ce2:68e1::1002"])
         with mock.patch.object(lan_access.socket, "getaddrinfo", return_value=infos), \
                 mock.patch.object(lan_access, "_try_socket_ip", return_value=None):
             entries = lan_access.detect_local_addresses(8795, adapters=[])
         self.assertEqual([e["host"] for e in entries],
-                         ["192.168.1.10", "2001:4860:4ce2:68e1::1002", "172.16.0.6"])
+                         ["192.168.1.10", "2001:4860:4ce2:68e1::1002", "172.16.0.7"])
 
     def test_probe_candidates_concurrent_and_rank_first(self):
         def fake_probe(url, timeout=1.5):
@@ -288,34 +288,78 @@ class VirtualAdapterAndConcurrencyTests(unittest.TestCase):
 
     def test_rank_candidates_respects_entry_virtual_and_rank_fields(self):
         items = [
-            {"url": "http://172.16.0.6:8795/", "virtual": True},
+            {"url": "http://172.16.0.7:8795/", "virtual": True},
             {"url": "http://[2408:8207::1]:8795/", "kind": "global_ipv6", "rank": 1},
             {"url": "http://192.168.1.10:8795/", "kind": "lan_ipv4", "rank": 0},
         ]
         ranked = lan_access.rank_candidates(items)
         self.assertEqual([x["url"] for x in ranked],
                          ["http://192.168.1.10:8795/", "http://[2408:8207::1]:8795/",
-                          "http://172.16.0.6:8795/"])
+                          "http://172.16.0.7:8795/"])
 
 
 class MobileIdentityTests(unittest.TestCase):
+    LONG_CODE_RE = r"^[23456789ABCDEFGHJKMNPQRSTVWXYZ]{20}$"
+    DISPLAY_CODE_RE = r"^[23456789ABCDEFGHJKMNPQRSTVWXYZ]{5}(?:-[23456789ABCDEFGHJKMNPQRSTVWXYZ]{5}){3}$"
+
     def test_persists_pair_code_secret_pin_across_reload_and_reset(self):
         home = Path(tempfile.mkdtemp(prefix="photo-identity-"))
         try:
             ident = lan_access.MobileIdentity(home).load_or_create()
-            self.assertRegex(ident.pair_code, r"^[A-Z0-9]{6,16}$")
+            self.assertRegex(ident.pair_code, self.LONG_CODE_RE)
+            self.assertRegex(lan_access.format_pair_code(ident.pair_code), self.DISPLAY_CODE_RE)
+            self.assertEqual(lan_access.normalize_pair_code(lan_access.format_pair_code(ident.pair_code)),
+                             ident.pair_code)
+            self.assertGreaterEqual(len(ident.pair_code), 20)
             self.assertRegex(ident.pin, r"^\d{6}$")
             self.assertGreaterEqual(len(ident.host_secret), 32)
             self.assertTrue((home / "mobile_identity.json").is_file())
+            self.assertTrue(lan_access.is_valid_pair_code(ident.pair_code))
+            self.assertTrue(lan_access.is_valid_pair_code(lan_access.format_pair_code(ident.pair_code)))
+            self.assertFalse(lan_access.is_valid_pair_code("123456"))
             again = lan_access.MobileIdentity(home).load_or_create()
             self.assertEqual((again.pair_code, again.host_secret, again.pin),
                              (ident.pair_code, ident.host_secret, ident.pin))
             new_code = again.reset_pair_code()
             self.assertNotEqual(new_code, ident.pair_code)
+            self.assertRegex(new_code, self.LONG_CODE_RE)
             self.assertEqual(lan_access.MobileIdentity(home).load_or_create().pair_code, new_code)
             new_pin = again.reset_pin()
             self.assertNotEqual(new_pin, ident.pin)
             self.assertEqual(lan_access.MobileIdentity(home).load_or_create().pin, new_pin)
+            with self.assertRaises(ValueError):
+                again.update(pair_code="123456")
+            with self.assertRaises(ValueError):
+                again.update(pair_code="ABCDE-FGHIJ-KLMNO-PQRST")  # 含易混淆非法字符 I/L/O
+            # 分块连字符格式可被 update 规范化保存
+            chunked = lan_access.format_pair_code(ident.pair_code)
+            again.update(pair_code=chunked)
+            self.assertEqual(again.pair_code, ident.pair_code)
+        finally:
+            shutil.rmtree(home, ignore_errors=True)
+
+    def test_legacy_six_digit_code_migrates_to_long_code_keeping_secret_and_pin(self):
+        home = Path(tempfile.mkdtemp(prefix="photo-identity-legacy-"))
+        try:
+            legacy_secret = "ab" * 16
+            (home / "mobile_identity.json").write_text(json.dumps({
+                "version": 1, "pair_code": "482913",
+                "host_secret": legacy_secret, "pin": "246810",
+            }), encoding="utf-8")
+            ident = lan_access.MobileIdentity(home).load_or_create()
+            self.assertRegex(ident.pair_code, self.LONG_CODE_RE)
+            self.assertNotEqual(ident.pair_code, "482913")
+            self.assertEqual(ident.host_secret, legacy_secret)
+            self.assertEqual(ident.pin, "246810")
+            saved = json.loads((home / "mobile_identity.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["version"], 2)
+            self.assertEqual(saved["pair_code"], ident.pair_code)
+            # 再次加载保持长码不变
+            again = lan_access.MobileIdentity(home).load_or_create()
+            self.assertEqual(again.pair_code, ident.pair_code)
+            # 分块展示与二维码密钥格式
+            d = ident.as_dict()
+            self.assertEqual(d["pair_code_display"], lan_access.format_pair_code(ident.pair_code))
         finally:
             shutil.rmtree(home, ignore_errors=True)
 
@@ -324,7 +368,7 @@ class MobileIdentityTests(unittest.TestCase):
         try:
             (home / "mobile_identity.json").write_text("{not json", encoding="utf-8")
             ident = lan_access.MobileIdentity(home).load_or_create()
-            self.assertRegex(ident.pair_code, r"^[A-Z0-9]{6,16}$")
+            self.assertRegex(ident.pair_code, self.LONG_CODE_RE)
             self.assertRegex(ident.pin, r"^\d{6}$")
             data = json.loads((home / "mobile_identity.json").read_text(encoding="utf-8"))
             self.assertEqual(data["pair_code"], ident.pair_code)
@@ -348,12 +392,8 @@ class LanAccessUnitTests(unittest.TestCase):
         lan = lan_access.LanAccess(enabled=True, pin="123456", candidate_ips=["192.168.1.5"])
         self.assertEqual(lan.pin, "123456")
         self.assertTrue(len(lan.secret) >= 32)
-        # 连接密码支持自定义字母/数字/符号（4-64 位）；旧的 6 位数字 PIN 仍兼容
-        self.assertTrue(lan_access.PASSWORD_RE.match("Abc!1234-x"))
-        self.assertTrue(lan_access.PASSWORD_RE.match(lan_access.generate_password()))
-        self.assertFalse(lan_access.PASSWORD_RE.match("123"))
         with self.assertRaises(ValueError):
-            lan_access.LanAccess(enabled=True, pin="123")
+            lan_access.LanAccess(enabled=True, pin="12345")
 
     def test_env_flag_parsing(self):
         self.assertTrue(lan_access.env_lan_enabled({"PHOTO_SORTER_LAN": "1"}))
@@ -770,7 +810,7 @@ class LanServerIntegrationTests(unittest.TestCase, HttpMixin):
             self.assertEqual(status, 200, raw)
             data = json.loads(raw.decode("utf-8"))
             self.assertTrue(data["ok"])
-            self.assertRegex(data["code"], r"^[A-Z0-9]{6,16}$")
+            self.assertRegex(data["code"], r"^[23456789ABCDEFGHJKMNPQRSTVWXYZ]{20}$")
             self.assertEqual(len(data["candidates"]), 2)
             self.assertIn("/connect?", data["connect_url"])
             # 手机端凭配对码在桥接服务换取候选地址
@@ -793,20 +833,52 @@ class LanServerIntegrationTests(unittest.TestCase, HttpMixin):
             self.assertEqual(info["bridge"]["active_rooms"], 1)
             self.assertEqual(info["bridge"]["last"]["code"], data["code"])
             self.assertFalse(info["bridge"]["last"]["expired"])
+            # Item 112：/api/lan/info 也回显持久身份里的长配对码（含分块展示）
+            self.assertRegex(info["pair_code"], r"^[23456789ABCDEFGHJKMNPQRSTVWXYZ]{20}$")
+            self.assertRegex(info["pair_code_display"],
+                             r"^[23456789ABCDEFGHJKMNPQRSTVWXYZ]{5}(?:-[23456789ABCDEFGHJKMNPQRSTVWXYZ]{5}){3}$")
+            # 桥接服务同时接受带分块连字符的同一配对码（normalize_code 去分隔符）
+            conn = http.client.HTTPConnection("127.0.0.1", bport, timeout=5)
+            try:
+                chunked = lan_access.format_pair_code(data["code"])
+                conn.request("GET", "/bridge/resolve?code=" + chunked)
+                resp = conn.getresponse()
+                body2 = json.loads(resp.read().decode("utf-8"))
+            finally:
+                conn.close()
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(body2["code"], data["code"])
         finally:
             bhttpd.shutdown()
             bhttpd.server_close()
             bthread.join(timeout=3)
 
     def test_bridge_register_without_url_reports_error(self):
+        """Item 115：未显式配置时默认走免费公共信标（不绑定私人 IP）；断网时如实返回错误。"""
         old = os.environ.pop(lan_access.BRIDGE_ENV, None)
         try:
             token = self._token()
+            status, _hs, info = self.get_json(
+                "/api/lan/info", headers={"Authorization": "Bearer " + token})
+            self.assertEqual(status, 200)
+            self.assertTrue(info["bridge"]["configured"])
+            self.assertEqual(info["bridge"]["url"], "https://ntfy.sh/photosorter-v1")
+            self.assertEqual(info["bridge"]["mode"], "ntfy-public")
             status, _hs, raw = self.request(
                 "POST", "/api/lan/bridge/register", {},
                 headers={"Authorization": "Bearer " + token, "X-PhotoSorter": "1"})
-            self.assertEqual(status, 400)
-            self.assertIn("桥接", raw.decode("utf-8"))
+            # 零配置默认走公共免费 ntfy 信标：联网时直接登记成功（不落私人 IP）；离线时如实报错
+            if status == 200:
+                reg = json.loads(raw.decode("utf-8"))
+                self.assertTrue(reg.get("ok"))
+                self.assertEqual(reg.get("bridge_url"), "https://ntfy.sh/photosorter-v1")
+                self.assertRegex(reg.get("code") or "", r"^[A-Z0-9]{20}$")
+                self.assertTrue(reg.get("candidates"))
+                self.assertTrue(all(not str(c).startswith("http://203.0.113.") for c in reg["candidates"]))
+            else:
+                self.assertIn(status, (400, 502), raw[:200])
+                text = raw.decode("utf-8", "replace")
+                self.assertTrue("信标" in text or "桥接" in text, text)
         finally:
             if old is not None:
                 os.environ[lan_access.BRIDGE_ENV] = old
@@ -859,6 +931,23 @@ class BridgeStoreUnitTests(unittest.TestCase):
         self.assertTrue(res["ok"])
         self.assertEqual(self.store.resolve("URL001")["candidates"],
                          ["http://192.168.1.5:8795", "http://192.168.1.6:8795/"])
+
+    def test_long_high_entropy_pair_code_and_hyphen_normalization(self):
+        # Item 112：20 位长配对码 + 分块连字符输入规范化；超过 32 位或非法字符仍拒绝
+        long_code = "K7M2PQRSTVWXYZ234567"
+        chunked = "K7M2P-QRSTV-WXYZ2-34567"
+        res = self.store.register(chunked, ["http://192.168.1.5:8795/"], "secret-long")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["code"], long_code)
+        self.assertEqual(self.store.resolve(long_code.lower())["code"], long_code)
+        self.assertEqual(self.store.resolve(chunked)["candidates"],
+                         ["http://192.168.1.5:8795/"])
+        self.assertEqual(bridge_server.validate_code(chunked), long_code)
+        self.assertEqual(bridge_server.normalize_code(" abcde-fghij klmno "), "ABCDEFGHIJKLMNO")
+        with self.assertRaises(bridge_server.BridgeError):
+            bridge_server.validate_code("A" * 33)
+        with self.assertRaises(bridge_server.BridgeError):
+            bridge_server.validate_code("ABC-DEF!")
 
     def test_register_validation(self):
         with self.assertRaises(bridge_server.BridgeError):
@@ -1092,6 +1181,178 @@ class WiringTests(unittest.TestCase):
         source = inspect.getsource(client_app.main)
         self.assertIn("--lan", source)
         self.assertIn("lan_access.env_lan_enabled", inspect.getsource(client_app))
+
+
+class GlobalIpv6DetectionTests(unittest.TestCase):
+    """Item 116：公网/全局单播 IPv6 检测（排除 ::1 / fe80:: / ULA）与接口字段。"""
+
+    def test_detect_global_ipv6_excludes_loopback_link_local_ula(self):
+        adapters = lan_access.parse_ipconfig_adapters(IPCONFIG_SAMPLE)
+        infos = _fake_getaddrinfo([
+            "::1", "fe80::1", "fe80::1%19", "fd00::1234",
+            "2001:4860:4ce2:68e1::1002", "192.168.1.10"])
+        with mock.patch.object(lan_access.socket, "getaddrinfo", return_value=infos), \
+                mock.patch.object(lan_access, "_try_socket_ip", return_value=None):
+            addrs = lan_access.detect_global_ipv6_addresses(adapters=adapters)
+            self.assertEqual(addrs, ["2001:4860:4ce2:68e1::1002"])
+            self.assertTrue(lan_access.has_global_ipv6(adapters=adapters))
+        self.assertEqual(lan_access.classify_ip("::1"), "loopback")
+        for bad in ("fe80::1", "fe80::1%19", "fd00::1"):
+            self.assertIsNone(lan_access.classify_ip(bad))
+        infos4 = _fake_getaddrinfo(["192.168.1.10", "::1", "fe80::1"])
+        with mock.patch.object(lan_access.socket, "getaddrinfo", return_value=infos4), \
+                mock.patch.object(lan_access, "_try_socket_ip", return_value=None):
+            self.assertEqual(lan_access.detect_global_ipv6_addresses(adapters=adapters), [])
+            self.assertFalse(lan_access.has_global_ipv6(adapters=adapters))
+
+    def test_lan_info_has_global_ipv6_flag_deterministic_with_candidates(self):
+        lan4 = lan_access.LanAccess(enabled=True, pin="123456",
+                                    candidate_ips=["192.168.1.50"])
+        self.assertFalse(lan4.info_payload()["has_global_ipv6"])
+        lan6 = lan_access.LanAccess(
+            enabled=True, pin="123456",
+            candidate_ips=["192.168.1.50", "2408:8207:abcd::20"])
+        self.assertTrue(lan6.info_payload()["has_global_ipv6"])
+        lan_bad = lan_access.LanAccess(
+            enabled=True, pin="123456", candidate_ips=["::1", "fe80::1", "fd00::1"])
+        self.assertFalse(lan_bad.info_payload()["has_global_ipv6"])
+
+
+class PinChangeEndpointTests(unittest.TestCase, HttpMixin):
+    """Item 116：桌面端自定义修改 6 位 PIN（仅本机回环同源、落盘、立即四通道生效）。"""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="photo-pin-change-"))
+        self.state, self.home, self.lib = make_state(self.tmp)
+        self.identity = lan_access.MobileIdentity(self.home)
+        self.identity.load_or_create()
+        self.identity.set_pin("246810")
+        self.state.mobile_identity = self.identity
+        self.lan = lan_access.LanAccess(
+            enabled=True, pin="246810", secret="q" * 32,
+            loopback_trusted=True,
+            candidate_ips=["192.168.1.50"], hostname="pin-pc")
+        self.httpd = server.make_server(self.state, port=0, lan=self.lan)
+        self.port = int(self.httpd.server_address[1])
+        self.thread = threading.Thread(
+            target=self.httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        try:
+            self.httpd.shutdown()
+            self.httpd.server_close()
+        finally:
+            self.thread.join(timeout=3)
+            shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _post_pin(self, body, headers=None):
+        h = {"X-PhotoSorter": "1"}
+        h.update(headers or {})
+        status, _hs, raw = self.request("POST", "/api/lan/pin", body, headers=h)
+        try:
+            data = json.loads(raw.decode("utf-8") or "{}")
+        except Exception:                                       # noqa: BLE001
+            data = {}
+        return status, data
+
+    def test_set_pin_validation_persistence_access_and_immediate_effect(self):
+        status, hs, raw = self.request("POST", "/api/lan/auth", {"pin": "246810"})
+        self.assertEqual(status, 200, raw)
+        old_token = json.loads(raw.decode("utf-8"))["token"]
+        self.assertTrue(self.lan.verify_token(old_token))
+
+        # 非 6 位数字一律 400 且不改配置
+        for bad in ("12345", "1234567", "abcdef", "", None):
+            status, data = self._post_pin({"pin": bad})
+            self.assertEqual(status, 400, (bad, data))
+            self.assertFalse(data.get("ok"))
+        self.assertEqual(self.identity.pin, "246810")
+        self.assertEqual(self.lan.pin, "246810")
+
+        # 自定义 6 位 PIN：保存落盘 + 立即生效（旧 PIN/旧 Token 失效）
+        status, data = self._post_pin({"pin": "654321"})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["pin"], "654321")
+        self.assertEqual(self.identity.pin, "654321")
+        self.assertEqual(self.lan.pin, "654321")
+        disk = json.loads((self.home / "mobile_identity.json").read_text(encoding="utf-8"))
+        self.assertEqual(disk["pin"], "654321")
+        self.assertIsNone(self.lan.verify_token(old_token))
+        self.assertEqual(self.request("POST", "/api/lan/auth", {"pin": "246810"})[0], 401)
+        status, _hs, raw = self.request("POST", "/api/lan/auth", {"pin": "654321"})
+        self.assertEqual(status, 200, raw)
+        new_token = json.loads(raw.decode("utf-8"))["token"]
+        self.assertTrue(self.lan.verify_token(new_token))
+
+        # 仅本机回环同源：缺 X-PhotoSorter / 跨站 Origin / 非回环客户端都拒绝
+        status, hs, raw = self.request("POST", "/api/lan/pin", {"pin": "111111"})
+        self.assertEqual(status, 403, raw)
+        status, data = self._post_pin({"pin": "111111"}, headers={"Origin": "http://evil.example"})
+        self.assertEqual(status, 403, data)
+        with mock.patch.object(lan_access, "is_loopback_ip", return_value=False):
+            status, data = self._post_pin(
+                {"pin": "111111"},
+                headers={"Authorization": "Bearer " + new_token,
+                         "Origin": "http://127.0.0.1:%d" % self.port})
+        self.assertEqual(status, 403, data)
+        self.assertEqual(self.identity.pin, "654321")
+
+        # random=true：生成并保存不同的 6 位 PIN
+        status, data = self._post_pin({"random": True})
+        self.assertEqual(status, 200, data)
+        self.assertRegex(data["pin"], r"^\d{6}$")
+        self.assertNotEqual(data["pin"], "654321")
+        self.assertEqual(self.identity.pin, data["pin"])
+        self.assertEqual(self.lan.pin, data["pin"])
+
+    def test_info_and_p2p_status_expose_has_global_ipv6(self):
+        status, _hs, info = self.get_json("/api/lan/info")
+        self.assertEqual(status, 200)
+        self.assertIn("has_global_ipv6", info)
+        self.assertFalse(info["has_global_ipv6"])
+        self.lan.candidate_ips = ["192.168.1.50", "2408:8207:abcd::20"]
+        self.lan.refresh_addresses()
+        status, _hs, info = self.get_json("/api/lan/info")
+        self.assertEqual(status, 200)
+        self.assertTrue(info["has_global_ipv6"])
+        self.assertTrue(any(a.get("kind") == "global_ipv6" for a in info["addresses"]))
+        status, _hs, p2p = self.get_json("/api/p2p/status")
+        self.assertEqual(status, 200)
+        self.assertIn("has_global_ipv6", p2p)
+        self.assertIsInstance(p2p["has_global_ipv6"], bool)
+
+    def test_set_pin_propagates_to_p2p_sessions_and_udp_tunnel(self):
+        import p2p_host
+        import udp_tunnel
+        sessions = p2p_host.P2PSessionManager(lan=self.lan, pin=self.lan.pin)
+        first = sessions.authenticate("phone-1", "246810")
+        self.assertTrue(first.get("ok"), first)
+        self.assertTrue(sessions.is_authed("phone-1"))
+        tunnel = object.__new__(udp_tunnel.UdpTunnelHost)
+        tunnel.lan = self.lan
+        tunnel.pin = self.lan.pin
+        host = object.__new__(p2p_host.P2PHost)
+        host.sessions = sessions
+        host.udp_tunnel = tunnel
+        host._lock = threading.RLock()
+        host.log = lambda _m: None
+        self.httpd.p2p_host = host
+
+        status, data = self._post_pin({"pin": "888888"})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["pin"], "888888")
+        self.assertEqual(sessions.pin, "888888")
+        self.assertEqual(self.lan.pin, "888888")
+        self.assertEqual(tunnel.pin, "888888")
+        self.assertEqual(tunnel.lan.pin, "888888")
+        self.assertFalse(sessions.is_authed("phone-1"), "改 PIN 后旧 P2P 会话应失效")
+        self.assertEqual(sessions.authenticate("phone-1", "246810")["status"], 401)
+        ok = sessions.authenticate("phone-1", "888888")
+        self.assertTrue(ok.get("ok"), ok)
+        self.assertTrue(sessions.is_authed("phone-1"))
+        with self.assertRaises(ValueError):
+            tunnel.set_pin("123")
 
 
 if __name__ == "__main__":

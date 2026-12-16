@@ -5,7 +5,6 @@
  *   - ECDH 共享密钥 Z = 标量乘结果点 x 坐标 32B 大端；
  *   - salt = host_nonce(16B) || client_nonce(16B)；
  *   - prk_punch = HMAC-SHA256(salt, Z)；prk_traffic = HMAC-SHA256(salt, Z || PIN_ascii)；
- *     连接密码为 4-64 位可见 ASCII（旧 6 位数字 PIN 为其子集；123456 固定向量字节序不变）；
  *   - HKDF-Expand 派生 k_*（32B）与 nonce prefix_*（4B）；
  *   - AES-256-GCM：nonce = prefix(4B) || seq(8B BE)，AAD = "PSU1"，密文 || 16B tag。
  *
@@ -372,17 +371,17 @@ public final class TunnelCrypto {
             throw new CryptoFailure("host_nonce / client_nonce 必须各 16 字节");
         }
         String pinText = pin == null ? "" : pin.trim();
-        if (!pinText.matches("[\\x21-\\x7e]{4,64}")) {
-            throw new CryptoFailure("连接密码必须是 4-64 位可见字符");
+        if (!pinText.matches("\\d{6}")) {
+            throw new CryptoFailure("PIN 必须是 6 位数字");
         }
         byte[] pinBytes = pinText.getBytes(StandardCharsets.US_ASCII);
         byte[] salt = new byte[32];
         System.arraycopy(hostNonce, 0, salt, 0, 16);
         System.arraycopy(clientNonce, 0, salt, 16, 16);
         byte[] prkPunch = hkdfExtract(salt, sharedSecret);
-        byte[] zPin = new byte[32 + pinBytes.length];
+        byte[] zPin = new byte[38];
         System.arraycopy(sharedSecret, 0, zPin, 0, 32);
-        System.arraycopy(pinBytes, 0, zPin, 32, pinBytes.length);
+        System.arraycopy(pinBytes, 0, zPin, 32, 6);
         byte[] prkTraffic = hkdfExtract(salt, zPin);
         return new SessionKeys(
                 salt, prkPunch, prkTraffic,

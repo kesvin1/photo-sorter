@@ -19,7 +19,7 @@ from pathlib import Path
 
 APP_NAME = "photo-sorter"
 APP_TITLE = "照片筛选器"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
 
 # 源码运行时的项目根目录（本文件所在目录）。干净 git archive 导出后依然成立。
 PROJECT_ROOT = Path(__file__).resolve().parent

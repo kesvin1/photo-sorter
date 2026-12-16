@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""照片筛选器 · PC 端原生加密 UDP 穿透通道
+"""照片筛选器 · PC 端原生加密 UDP 穿透通道（Item 90 Part 1）
 
 
 目标：摆脱 `msedge --headless` WebRTC DataChannel 的 8KB/16KB 瓶颈，用原生 UDP
@@ -25,7 +25,7 @@
      client_nonce, ikm=ECDH_Z||PIN, ...)，未掌握 PIN 连 GCM 都解不开；PIN 错误限流
      复用 lan_access.LanAccess.authenticate（与 WebRTC P2P 共用 "p2p" 计数键）；
   6. 权限边界：转发到本机 127.0.0.1:<port> 前强制走 p2p_host.ReadOnlyPolicy
-     （GET/HEAD 只读白名单 + 唯一放行 POST /api/trash），其它写路由一律 403 readonly_mode。
+     （GET/HEAD 只读白名单 + 已鉴权手机整理写白名单），其它写路由一律 403 readonly_mode。
 
 只使用 Python 标准库 + 仓库内 lan_access / p2p_host；import 本模块无副作用
 （不绑端口、不连网、不加载 DLL、不写盘）。
@@ -78,7 +78,7 @@ DEFAULT_PUNCH_TIMEOUT = 5.0
 PORT_PREDICT_COUNT = 12                    # IPv4 srflx 端口预测 +1..+12
 MAX_STREAMS_PER_SESSION = 64
 MAX_CANDIDATES = 32
-MAX_REQUEST_BODY_BYTES = 512 * 1024
+MAX_REQUEST_BODY_BYTES = 32 * 1024 * 1024    # 宿主接收请求体上限（含手机备份上传；仍远小于响应上限）
 MAX_RESPONSE_BODY_BYTES = 64 * 1024 * 1024
 STREAM_QUEUE_LIMIT = 48
 SACK_EVERY_PACKETS = 4
@@ -112,8 +112,7 @@ STREAM_OPEN_RESPONSE = 1
 
 _CLIENT_ID_RE = re.compile(r"^[\w.-]{1,64}$", re.UNICODE)
 _KIND_RE = re.compile(r"^[a-z0-9_]{1,24}$")
-# 连接密码：4~64 位可见 ASCII（字母/数字/符号，不含空格）；旧 6 位数字 PIN 是其子集
-_PIN_RE = re.compile(r"^[\x21-\x7e]{4,64}$")
+_PIN_RE = re.compile(r"^\d{6}$")
 
 # 默认 STUN（Google / Cloudflare 为主，国内可达 STUN 兜底；可用 PHOTO_SORTER_UDP_STUN 覆盖）
 DEFAULT_STUN_SERVERS = (
@@ -159,7 +158,7 @@ class ReplayError(CryptoError):
 
 
 class PinAuthError(TunnelError):
-    """连接密码鉴权失败（携带限流剩余次数 / 重试等待）。"""
+    """PIN 鉴权失败（携带限流剩余次数 / 重试等待）。"""
 
     def __init__(self, status=401, remaining=0, retry_after=0, message=""):
         self.status = int(status)
@@ -167,9 +166,9 @@ class PinAuthError(TunnelError):
         self.retry_after = int(retry_after or 0)
         if not message:
             if self.status == 429:
-                message = "连接密码尝试过于频繁，请 %d 秒后再试" % max(1, self.retry_after)
+                message = "PIN 尝试过于频繁，请 %d 秒后再试" % max(1, self.retry_after)
             else:
-                message = "连接密码不正确，还可以尝试 %d 次" % self.remaining
+                message = "PIN 不正确，还可以尝试 %d 次" % self.remaining
         super().__init__(message)
 
 
@@ -725,8 +724,8 @@ def hkdf_sha256(ikm, salt, info: bytes, length: int) -> bytes:
 def _pin_bytes(pin) -> bytes:
     text = str(pin if pin is not None else "").strip()
     if not _PIN_RE.fullmatch(text):
-        raise ValueError("连接密码必须是 4-64 位可见字符")
-    return text.encode("utf-8")
+        raise ValueError("PIN 必须是 6 位数字")
+    return text.encode("ascii")
 
 
 def derive_udp_session_keys(shared_secret: bytes, pin, host_nonce: bytes,
@@ -736,7 +735,7 @@ def derive_udp_session_keys(shared_secret: bytes, pin, host_nonce: bytes,
     字节序/标签固定（供 Part 2 Java 对齐）：
       salt        = host_nonce(16B raw) || client_nonce(16B raw)
       prk_punch   = HKDF-Extract(salt, Z)
-      prk_traffic = HKDF-Extract(salt, Z || PIN(4-64 位可见 ASCII；旧 6 位 123456 向量字节序不变))
+      prk_traffic = HKDF-Extract(salt, Z || PIN(6 位 ASCII))
       k_*         = HKDF-Expand(prk_*, label, 32)   # 见 _HKDF_LABELS（k_c2s/k_s2c 由 prk_traffic）
       prefix_*    = HKDF-Expand(prk_punch, label, 4)  # 12B nonce 前 4 字节（全部来自 prk_punch！
 
@@ -2702,7 +2701,7 @@ class TunnelSession:
 
 # --------------------------------------------------------------------------- 小工具：HTTP / 桥接信令
 def _http_json(method: str, url: str, payload=None, headers=None, timeout: float = 3.0):
-    req_headers = {"Cache-Control": "no-store", "X-PhotoSorter": "1"}
+    req_headers = {"Cache-Control": "no-store"}
     req_headers.update(headers or {})
     data = None
     if payload is not None:
@@ -2821,7 +2820,7 @@ class TunnelRequest:
 
 # --------------------------------------------------------------------------- UdpTunnelClient
 class UdpTunnelClient:
-    """手机/测试端原生 UDP 隧道客户端：信令 → 打洞 → 连接密码鉴权 → 多路 HTTP 请求。"""
+    """手机/测试端原生 UDP 隧道客户端：信令 → 打洞 → PIN 鉴权 → 多路 HTTP 请求。"""
 
     def __init__(self, bridge_url: str = "", code: str = "", pin: str = "", *,
                  client_id: str | None = None, stun_servers=None, local_candidates=None,
@@ -2832,7 +2831,7 @@ class UdpTunnelClient:
                  auth_retry_interval: float = 0.45, punch_interval: float = DEFAULT_PUNCH_INTERVAL,
                  punch_timeout: float = 4.0, replay_window: int = REPLAY_WINDOW):
         self.bridge_url = str(bridge_url or "").strip().rstrip("/")
-        self.code = str(code or "").strip().upper()
+        self.code = lan_access.normalize_pair_code(code)
         self.pin = str(pin or "").strip()
         self.client_id = str(client_id or ("udp-" + secrets.token_hex(6))).strip()
         if not _CLIENT_ID_RE.fullmatch(self.client_id):
@@ -3027,7 +3026,7 @@ class UdpTunnelClient:
                 fail_info = dict(session.auth_fail) if session.auth_fail else None
             if fail_info is not None:
                 self._cleanup_session(session)
-                self.last_error = "连接密码鉴权失败"
+                self.last_error = "PIN 鉴权失败"
                 raise PinAuthError(fail_info.get("status", 401),
                                    fail_info.get("remaining", 0),
                                    fail_info.get("retry_after", 0))
@@ -3042,12 +3041,12 @@ class UdpTunnelClient:
             fail_info = dict(session.auth_fail) if session.auth_fail else None
         if fail_info is not None:
             self._cleanup_session(session)
-            self.last_error = "连接密码鉴权失败"
+            self.last_error = "PIN 鉴权失败"
             raise PinAuthError(fail_info.get("status", 401),
                                fail_info.get("remaining", 0), fail_info.get("retry_after", 0))
         if not session.auth_ok_event.is_set():
             self._cleanup_session(session)
-            self.last_error = "连接密码鉴权超时"
+            self.last_error = "PIN 鉴权超时"
             raise TunnelError(self.last_error)
         with session._lock:
             session.authed = True
@@ -3350,7 +3349,7 @@ class UdpTunnelHost:
         self.clock = clock or time.time
         self.log = log or (lambda _m: None)
         self._bridge_url = str(bridge_url or "").strip().rstrip("/")
-        self._code = str(code or "").strip().upper()
+        self._code = lan_access.normalize_pair_code(code)
         self._host_secret = str(host_secret or "").strip().lower()
         self._provider = provider
         self._extra_public_ipv4 = str(extra_public_ipv4 or "")
@@ -3393,9 +3392,19 @@ class UdpTunnelHost:
             if bridge_url is not None:
                 self._bridge_url = str(bridge_url).strip().rstrip("/")
             if code is not None:
-                self._code = str(code).strip().upper()
+                self._code = lan_access.normalize_pair_code(code)
             if host_secret is not None:
                 self._host_secret = str(host_secret).strip().lower()
+
+    def set_pin(self, pin) -> str:
+        """运行时修改原生 UDP 隧道 PIN：同步底层 LanAccess 并立即用于后续握手密钥派生。"""
+        text = str(pin if pin is not None else "").strip()
+        if not lan_access.PIN_RE.match(text):
+            raise ValueError("PIN 必须是 6 位数字")
+        if self.lan is not None and str(getattr(self.lan, "pin", "")) != text:
+            self.lan.set_pin(text)
+        self.pin = text
+        return self.pin
 
     def _credentials(self) -> dict:
         if self._provider is not None:
@@ -3406,13 +3415,13 @@ class UdpTunnelHost:
             if isinstance(value, dict):
                 return {
                     "bridge_url": str(value.get("bridge_url") or "").strip().rstrip("/"),
-                    "code": str(value.get("code") or "").strip().upper(),
+                    "code": lan_access.normalize_pair_code(value.get("code")),
                     "host_secret": str(value.get("host_secret") or "").strip().lower(),
                     "public_ipv4": str(value.get("public_ipv4") or "").strip(),
                 }
             if isinstance(value, (tuple, list)) and len(value) >= 3:
                 return {"bridge_url": str(value[0] or "").strip().rstrip("/"),
-                        "code": str(value[1] or "").strip().upper(),
+                        "code": lan_access.normalize_pair_code(value[1]),
                         "host_secret": str(value[2] or "").strip().lower(),
                         "public_ipv4": str(value[3] if len(value) > 3 else "").strip()}
         with self._lock:
@@ -3778,7 +3787,7 @@ class UdpTunnelHost:
             session.keepalive_enabled = True
             session.last_rx = now
             self._stats["auth_ok"] += 1
-        self.log("UDP 隧道连接密码鉴权通过：%s" % session.client_id)
+        self.log("UDP 隧道 PIN 鉴权通过：%s" % session.client_id)
         return True
 
     def _on_traffic_crypto_failure(self, session: TunnelSession, addr) -> None:
@@ -3820,7 +3829,8 @@ class UdpTunnelHost:
                              status: int, error: str, message: str = "") -> None:
         payload = {"ok": False, "error": error}
         if error == p2p_host.READONLY_ERROR:
-            payload["message"] = "P2P 只读浏览模式：已拒绝写/删/改操作"
+            payload["message"] = message or (
+                "P2P 受限模式：已拒绝该操作（仅允许浏览/下载与已授权的手机整理操作）")
         elif message:
             payload["message"] = message
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -3845,7 +3855,14 @@ class UdpTunnelHost:
         conn = None
         try:
             wait_deadline = time.time() + self.proxy_timeout
+            upload_request = False
             while not stream.fin_event.is_set() and not stream.cancel_event.is_set():
+                head_now = stream.head or {}
+                if (not upload_request
+                        and str(head_now.get("path") or "").split("?", 1)[0]
+                        in ("/api/backup/upload", "/api/feed/upload")):
+                    upload_request = True
+                    wait_deadline = max(wait_deadline, time.time() + 180.0)
                 if session.closed or time.time() >= wait_deadline:
                     break
                 stream.fin_event.wait(0.05)
@@ -3869,20 +3886,12 @@ class UdpTunnelHost:
                 return
             body_bytes = None
             if method == "POST":
-                if target != "/api/trash":
-                    with self._lock:
-                        self._stats["policy_denied"] += 1
-                    self._send_synth_response(session, stream, 403, p2p_host.READONLY_ERROR)
-                    return
-                if stream.body:
-                    try:
-                        body_bytes = p2p_host.validate_trash_body(bytes(stream.body))
-                    except p2p_host.ProxyDenied as exc:
-                        self._send_synth_response(session, stream, exc.status, exc.error, exc.message)
-                        return
-                else:
-                    self._send_synth_response(session, stream, 400, "bad_request",
-                                              "POST /api/trash 缺少 JSON 请求体")
+                raw_body = bytes(stream.body) if stream.body else b""
+                try:
+                    body_bytes = p2p_host.validate_write_body(target, raw_body)
+                except p2p_host.ProxyDenied as exc:
+                    self._send_synth_response(session, stream, exc.status,
+                                              exc.error, exc.message)
                     return
             elif stream.body:
                 self._send_synth_response(session, stream, 400, "bad_request",
@@ -3903,6 +3912,9 @@ class UdpTunnelHost:
                     "X-PhotoSorter": "1",
                     "Origin": "http://127.0.0.1:%d" % self.upstream_port,
                 })
+                if p2p_host._target_base_path(target) in ("/api/backup/upload", "/api/feed/upload"):
+                    req_headers.update(p2p_host._upload_forward_headers(headers))
+                    req_headers["Content-Length"] = str(len(body_bytes or b""))
             conn.request(method, target, body=body_bytes, headers=req_headers)
             resp = conn.getresponse()
             upstream_headers = {}

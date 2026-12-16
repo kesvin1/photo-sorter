@@ -5,14 +5,14 @@ r"""干净 git archive 导出 + 隐私合规验证：只靠仓库里被跟踪的
   1. `git archive HEAD` 导出 zip → 临时目录解压；
   2. 断言没有运行期产物 / 构建产物混进仓库，且文档与脚本符合公开发布白名单
      （仅允许 README.md / README_EN.md / NOTICE.md / docs/udp_tunnel_protocol.md 这些 Markdown 文档，
-      仅允许 android/build_apk.ps1 与 run.bat 脚本）；
+      仅允许 android/build_apk.ps1、run.bat、launch.vbs 脚本）；
   3. 隐私扫描：对导出包里的全部文本文件应用**通用敏感规则**（个人用户目录、私钥头、
      常见云厂商 AccessKey / GitHub / Slack / API token、硬编码 Bearer 长令牌等）；
      另可通过环境变量 `PHOTO_SORTER_PRIVATE_PATTERNS_FILE` 加载**本机临时**私有敏感词规则
      （JSON 字符串数组或逐行正则，支持 # 注释）做更严格的本地核验——该文件绝不入库；
   4. 在导出目录里跑全量 unittest（discover，不依赖仓库外文件）；
   5. 在导出目录里真起 server.py，问 /api/health、/api/state 与首页，再正常终止；
-  6. 断言导出目录里没有生成 data/、logs/、config.json（运行期数据都该在 app-home）。
+  6. 断言导出目录里没有生成 data/、logs/、config.json 等运行期产物。
 
 用法：python tests\verify_clean_export.py
 环境变量：
@@ -45,6 +45,7 @@ ALLOWED_DOC_FILES = frozenset({
 })
 ALLOWED_PS1_FILES = frozenset({"android/build_apk.ps1"})
 ALLOWED_BAT_FILES = frozenset({"run.bat"})
+ALLOWED_VBS_FILES = frozenset({"launch.vbs"})
 
 # --------------------------------------------------------------------------- 通用敏感规则（不含任何真实私人字面量）
 # 用户目录规则排除常见占位用户名（如测试夹具里的 C:\Users\x\... / /home/user/...），
@@ -68,8 +69,8 @@ GENERIC_PRIVATE_PATTERNS = [
 
 TEXT_SUFFIXES = {
     ".py", ".js", ".html", ".css", ".java", ".md", ".ps1", ".yml", ".yaml",
-    ".bat", ".cmd", ".json", ".txt", ".gradle", ".properties", ".xml", ".gitignore",
-    ".spec", ".psd1", ".sh", ".toml", ".cfg", ".ini",
+    ".bat", ".cmd", ".vbs", ".json", ".txt", ".gradle", ".properties", ".xml",
+    ".gitignore", ".spec", ".psd1", ".sh", ".toml", ".cfg", ".ini",
 }
 
 
@@ -182,7 +183,8 @@ def _run(tmp: Path) -> int:
             continue
         if n.startswith(banned_prefixes) \
                 or n.endswith(("config.json", "index.json", ".apk", ".keystore",
-                               ".pyc", ".pyo", ".class", ".log")) \
+                               ".pyc", ".pyo", ".class", ".log",
+                               "mobile_identity.json", "backup_ledger.db")) \
                 or ".photo-sorter-trash" in n \
                 or "__pycache__" in n:
             bad.append(n)
@@ -196,46 +198,54 @@ def _run(tmp: Path) -> int:
         if n.endswith(".ps1") and n not in ALLOWED_PS1_FILES:
             bad.append(n)
             continue
-        if n.endswith((".bat", ".cmd", ".vbs", ".psd1")) and n not in ALLOWED_BAT_FILES:
+        if n.endswith(".vbs") and n not in ALLOWED_VBS_FILES:
+            bad.append(n)
+            continue
+        if n.endswith((".bat", ".cmd", ".psd1")) and n not in ALLOWED_BAT_FILES:
             bad.append(n)
             continue
     print("  %s 运行期产物/非白名单文档脚本检查（命中：%s）" % ("ok " if not bad else "FAIL", bad[:8]))
     if bad:
         return 1
     for must in ("client_app.py", "server.py", "lan_access.py", "bridge_server.py",
-                 "p2p_host.py", "udp_tunnel.py", "public_signal.py", "thumb_warmer.py",
-                 "library.py", "config.py", "paths.py", "runtime.py",
+                 "p2p_host.py", "udp_tunnel.py", "public_beacon.py", "thumb_warmer.py",
+                 "autostart.py", "tray.py", "library.py", "config.py", "paths.py", "runtime.py",
                  "web/index.html", "web/app.js", "web/style.css",
                  "web/mobile.css", "web/mobile.js", "web/connect.html",
-                 "web/p2p_client.js", "web/public_signal.js", "web/qr.js",
+                 "web/p2p_client.js", "web/sponsor_qr.png",
                  "web/webrtc_host.html", "web/webrtc_host.js",
-                 "tests/test_library.py", "tests/test_server.py",
+                 "tests/test_library.py", "tests/test_server.py", "tests/test_client.py",
                  "tests/test_mobile_bridge.py", "tests/test_p2p_bridge.py",
                  "tests/test_udp_tunnel.py", "tests/test_android_java.py",
                  "tests/test_mobile_native_tunnel.py", "tests/test_thumb_warmer.py",
-                 "tests/test_public_signal.py",
-                 "tests/test_mobile_wizard.py",
-                 "tests/test_opensource_p2.py",
+                 "tests/test_backup.py", "tests/test_config.py", "tests/test_item115.py",
+                 "tests/test_apk_push.py", "tests/verify_clean_export.py",
                  "tests/ui_smoke.py",
                  "tests/fixtures/sample.webm", "README.md", "README_EN.md",
-                 "LICENSE", "NOTICE.md", "requirements.txt", "photo_sorter.spec", "run.bat",
-                 ".github/workflows/release.yml",
+                 "LICENSE", "NOTICE.md", "requirements.txt", "photo_sorter.spec",
+                 "run.bat", "launch.vbs", ".github/workflows/release.yml",
                  "docs/udp_tunnel_protocol.md",
                  "android/settings.gradle", "android/build.gradle", "android/gradle.properties",
                  "android/app/build.gradle", "android/build_apk.ps1",
-                 "android/app/libs/core-3.5.3.jar",
                  "android/app/src/main/AndroidManifest.xml",
                  "android/app/src/main/mobile-entry.html",
+                 "android/app/src/main/res/drawable/ic_launcher.xml",
+                 "android/app/src/main/res/values/strings.xml",
+                 "android/app/src/main/res/values/themes.xml",
+                 "android/app/src/main/res/values-night/themes.xml",
                  "android/app/src/main/java/com/photosorter/mobile/MainActivity.java",
                  "android/app/src/main/java/com/photosorter/mobile/DownloadBridge.java",
-                 "android/app/src/main/java/com/photosorter/mobile/TunnelCrypto.java",
+                 "android/app/src/main/java/com/photosorter/mobile/LocalTunnelProxy.java",
+                 "android/app/src/main/java/com/photosorter/mobile/MediaBackupBridge.java",
+                 "android/app/src/main/java/com/photosorter/mobile/BeaconBridge.java",
                  "android/app/src/main/java/com/photosorter/mobile/MiniJson.java",
                  "android/app/src/main/java/com/photosorter/mobile/NativeUdpTunnel.java",
-                 "android/app/src/main/java/com/photosorter/mobile/LocalTunnelProxy.java",
-                 "android/app/src/main/java/com/photosorter/mobile/PublicSignalClient.java",
+                 "android/app/src/main/java/com/photosorter/mobile/QrDecoder.java",
+                 "android/app/src/main/java/com/photosorter/mobile/ScanQrActivity.java",
+                 "android/app/src/main/java/com/photosorter/mobile/TunnelCrypto.java",
+                 "android/tools/QrDecoderSelfTest.java",
                  "android/tools/TunnelCryptoSelfTest.java",
-                 "android/tools/TunnelIntegrationSelfTest.java",
-                 "android/tools/PublicSignalCryptoSelfTest.java"):
+                 "android/tools/TunnelIntegrationSelfTest.java"):
         if must not in names:
             print("  FAIL 导出里缺 %s" % must)
             return 1
@@ -260,7 +270,7 @@ def _run(tmp: Path) -> int:
     env["PYTHONIOENCODING"] = "utf-8"
     r = subprocess.run([PY, "-m", "unittest", "discover", "-s", "tests"],
                        cwd=str(export), env=env, capture_output=True, text=True,
-                       encoding="utf-8", errors="replace", timeout=600)
+                       encoding="utf-8", errors="replace", timeout=900)
     tail = (r.stderr or r.stdout).strip().splitlines()[-3:]
     print("  %s unittest（%s）" % ("ok " if r.returncode == 0 else "FAIL", " / ".join(tail)))
     if r.returncode != 0:
@@ -300,9 +310,10 @@ def _run(tmp: Path) -> int:
     print("  ok  服务已按测试要求终止（exit=%s）" % proc.returncode)
 
     print("[6] 导出目录没被运行期数据污染")
-    leftovers = [p for p in ("data", "logs", "config.json") if (export / p).exists()]
-    print("  %s 无 data/logs/config.json（命中：%s）" % ("ok " if not leftovers else "FAIL",
-                                                        leftovers))
+    leftovers = [p for p in ("data", "logs", "config.json", "mobile_identity.json",
+                             "backup_ledger.db") if (export / p).exists()]
+    print("  %s 无运行期产物（命中：%s）" % ("ok " if not leftovers else "FAIL",
+                                         leftovers))
     if leftovers:
         return 1
     if not (home / "config.json").exists():

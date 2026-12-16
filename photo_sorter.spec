@@ -3,19 +3,30 @@
 
 Build:  pyinstaller --noconfirm --clean photo_sorter.spec
 Output: dist/PhotoSorter/PhotoSorter.exe (+ _internal/ with web/ and dependencies)
+
+Item 108: if PhotoSorter-mobile.apk exists next to this spec (or in
+android/dist/), bundle it into the resource root so find_mobile_apk() can
+serve it offline. Missing APK is fine and never fails the build.
 """
 from pathlib import Path
 
 ROOT = Path(SPECPATH)
 APP_NAME = "PhotoSorter"
 
+datas = [
+    (str(ROOT / "web"), "web"),
+]
+for _apk in (ROOT / "PhotoSorter-mobile.apk",
+             ROOT / "android" / "dist" / "PhotoSorter-mobile.apk"):
+    if _apk.is_file():
+        datas.append((str(_apk), "."))
+        break
+
 a = Analysis(
     [str(ROOT / "client_app.py")],
     pathex=[str(ROOT)],
     binaries=[],
-    datas=[
-        (str(ROOT / "web"), "web"),
-    ],
+    datas=datas,
     hiddenimports=[
         "server",
         "paths",

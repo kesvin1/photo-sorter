@@ -4,7 +4,7 @@
  * 边界：
  *   - 信令只走搭桥服务器（offer / answer / ice），照片/视频数据只走 DataChannel；
  *   - DataChannel 收到的 auth / req / cancel 控制帧全部转给本机 Python
- *     /api/p2p/auth、/api/p2p/proxy（那里强制连接密码校验 + 只读白名单）；
+ *     /api/p2p/auth、/api/p2p/proxy（那里强制 PIN 校验 + 只读白名单）；
  *   - 回传大文件时按 16KB 分片，读取 res.body 流并按 dc.bufferedAmount 背压；
  *   - 收到 cancel 立即 abort 本地代理请求，及时释放本地文件/网络连接。
  * ========================================================================== */
@@ -541,7 +541,7 @@
     return dc;
   }
 
-  // 并发 POST（≤4 条在途，带 seq 供手机端重排）：串行时每条要等一次 host→Tokyo 往返（~430ms/128KB），
+  // 并发 POST（≤4 条在途，带 seq 供手机端重排）：串行时每条要等一次 host→信标 往返（~430ms/128KB），
   // 并发后能跑满 PC 上行（~430KB/s）。
   function pumpRelaySend(dc, clientId, queue) {
     if (dc.readyState !== 'open' || !config) return;
@@ -551,7 +551,7 @@
       dc.__inflight += 1;
       (async () => {
         try {
-          // 走本机 Python 转发（直连自建信标服务，绕开系统代理）：宿主页 Edge 的系统代理(Clash)会把直连 HTTP 拖慢好几倍
+          // 走本机 Python 转发（直连信标服务器）：宿主页 Edge 的系统代理会把直连 HTTP 拖慢好几倍
           const res = await nativeFetch('/api/p2p/relay/send', {
             method: 'POST',
             cache: 'no-store',

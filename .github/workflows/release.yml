@@ -15,7 +15,7 @@ permissions:
   contents: write
 
 jobs:
-  build-windows:
+  build-release:
     runs-on: windows-latest
     steps:
       - name: Checkout
@@ -33,9 +33,6 @@ jobs:
 
       - name: Run unit tests
         run: python -m unittest discover -s tests
-
-      - name: Build onedir bundle
-        run: pyinstaller --noconfirm --clean photo_sorter.spec
 
       - name: Set up Java 17 (Android build)
         uses: actions/setup-java@v4
@@ -56,6 +53,9 @@ jobs:
             throw "Android APK was not produced"
           }
           Copy-Item "android/app/build/outputs/apk/debug/app-debug.apk" "PhotoSorter-mobile.apk" -Force
+
+      - name: Build Windows onedir bundle (bundles PhotoSorter-mobile.apk)
+        run: pyinstaller --noconfirm --clean photo_sorter.spec
 
       - name: Package release archive and checksums
         shell: pwsh

@@ -1,12 +1,16 @@
-# PhotoSorter (Desktop + Android)
+# GuiTu / PhotoSorter (photo-sorter)
 
-A local-first photo/video organizer with direct device-to-device mobile access. The desktop app browses, classifies, favorites and trashes media; the Android app (or mobile web page) can browse, download originals and move items to the desktop recycle bin. **Photos and videos never pass through any relay server.**
+> **View anywhere, sort anywhere.**
 
-- **Desktop**: portable Windows bundle (`PhotoSorter-win-x64.zip`), local HTTP service, category cards, sub-library hotkeys, batch classify, favorites, recycle bin, multi-step undo, WebP thumbnails, 256px grid previews.
-- **Mobile**: `PhotoSorter-mobile.apk` (Android 7+, CI debug build with automatic debug signing — no private keys needed) or the `/connect` mobile web flow. Touch browsing, preview, single/batch download, move-to-trash.
-- **Direct-first connection**: LAN IPv4 → global IPv6 → **native encrypted UDP tunnel** (AES-256-GCM + ECDH P-256 + HKDF-SHA256, custom reliable multiplexed transport) → WebRTC P2P fallback.
-- **Default public free signaling**: zero account, zero server, zero private keys. Signals ride public free MQTT brokers, and **every signal payload is end-to-end encrypted with a key derived from the pairing code (HKDF-SHA256 + AES-256-GCM)**. Brokers never see real IP/ports/SDP and never carry media.
-- **Bring your own beacon**: bundled `bridge_server.py` (in-memory, signaling-only) can be selected with one click.
+A local-first photo/video organizer with direct device-to-device mobile access. The desktop app browses, classifies, favorites and trashes media; the Android app (or mobile web page) can browse, download originals, move items to the desktop recycle bin, and back up phone albums to the PC. **Photos and videos never pass through any relay server.**
+
+> Note: the desktop executable, release assets and repository keep the `PhotoSorter` / `photo-sorter` names for continuity; the product's Chinese name is **归图（GuiTu）**.
+
+- **Desktop**: portable Windows bundle (`PhotoSorter-win-x64.zip`, extract and double-click `PhotoSorter.exe`; the mobile APK is bundled inside), borderless app window, system-tray background mode, optional auto-start, local HTTP service with local/LAN authentication, categories and nested sub-libraries, virtual libraries (source/camera/place), batch classify, favorites, recycle bin, multi-step undo, WebP thumbnails, video playback, resume classification, drag-and-drop direct import, rename and detailed info.
+- **Mobile**: `PhotoSorter-mobile.apk` (Android 7+, debug build with automatic debug signing — no private keys needed) or the `/connect` mobile web flow. Two persistent tabs ("Phone album" / "Cloud album"), native camera QR pairing, incremental deduplicated phone-album backup, touch browsing, large preview, single/batch download, move-to-trash, five quick-classify buttons, create category, single/multi-select classify and undo, rename and detailed info.
+- **Direct-first connection**: LAN IPv4 → global IPv6 → **native encrypted UDP tunnel** (AES-256-GCM + ECDH P-256 + HKDF-SHA256, custom reliable multiplexed transport) → **WebRTC P2P** fallback (optional TURN relay).
+- **Default public free beacon**: zero-config, no account, no server needed. Uses `https://ntfy.sh/photosorter-v1` to exchange address/signaling envelopes; the topic is derived from a hash of the pairing code, and media always flows directly between devices.
+- **Bring your own beacon**: bundled `bridge_server.py` (standard library only, in-memory, signaling-only) can be selected at any time.
 
 ## Core pain points and interaction philosophy
 
@@ -14,115 +18,119 @@ A local-first photo/video organizer with direct device-to-device mobile access. 
 
 Two of the biggest pain points in photography: **① phone storage is always running out; ② photos are hard to organize after a shoot.** Backing up to a PC makes photos hard to view when away; cloud drives cost money, raise privacy concerns, and lack album-style multi-select classification; pure AI only mechanically understands time, place and faces — it cannot grasp the real meaning behind a photo and cannot fully replace human classification.
 
-`photo-sorter` keeps **multi-select classification and safe file flow** (move/copy only, never overwrite, deletes go to a recycle bin) and adds **thumbnail-strip assisted selection (press-and-hold multi-select), full-size preview for detail, and manual hotkey sorting** for efficient human–AI collaboration: organize locally on the PC and browse/download securely from your phone anywhere, with photos and videos never passing through any cloud.
+`photo-sorter` keeps **multi-select classification and safe file flow** (move/copy only, never overwrite, deletes go to a recycle bin) and adds **thumbnail-strip assisted selection, full-size preview and manual hotkey sorting** for efficient human–AI collaboration: organize locally on the PC and browse/download/sort securely from your phone anywhere, with photos and videos never passing through any cloud.
 
 ## Table of contents
 
-- [Core pain points and interaction philosophy](#core-pain-points-and-interaction-philosophy)
+- [What's new in v1.4.0 (Items 108–116)](#whats-new-in-v140-items-108116)
 - [Quick start (desktop)](#quick-start-desktop)
 - [Android app](#android-app)
-- [Public free signaling & privacy](#public-free-signaling--privacy)
+- [Public free beacon & privacy](#public-free-beacon--privacy)
 - [Custom signal server (optional)](#custom-signal-server-optional)
 - [QR pairing](#qr-pairing)
 - [Custom password & pairing code](#custom-password--pairing-code)
-- [Multiple computers / auto login](#multiple-computers--auto-login)
-- [Desktop 5-step mobile remote-connection setup wizard (every step skippable)](#desktop-5-step-mobile-remote-connection-setup-wizard-every-step-skippable)
+- [Multiple computers / auto login / disconnect](#multiple-computers--auto-login--disconnect)
+- [Phone album backup & virtual libraries](#phone-album-backup--virtual-libraries)
 - [Native encrypted UDP direct tunnel](#native-encrypted-udp-direct-tunnel)
 - [Build / test from source](#build--test-from-source)
 - [License & disclaimer](#license--disclaimer)
 
+## What's new in v1.4.0 (Items 108–116)
+
+- **Native QR scanning on Android**: built-in camera scanner (`ScanQrActivity` + pure Java `QrDecoder`, QR versions 1–10 / ECC M / UTF-8, zero third-party scanning libraries). Scan results are parsed into pairing code, beacon address, LAN address and `#pin`, then connect automatically.
+- **Public free beacon**: default `https://ntfy.sh/photosorter-v1` (`public_beacon.py` runs a local proxy translating `/bridge/*` to an ntfy topic). The topic name is derived from the pairing code hash; only pairing/address/signaling envelopes are exchanged — never photos or videos. Custom `--bridge-url` remains supported.
+- **Two mobile tabs**: persistent "📱 Phone album | ☁️ Cloud album" tabs. Phone album supports incremental backup (server-side SHA-256 deduplication ledger `backup_ledger.db`, duplicates never hit disk, no overwrites). Cloud album browses the desktop library; "📥 Import photos" is available on the main canvas (to Unclassified) and inside every library level (to that library).
+- **Real entity libraries**: `Unclassified` / `Favorites` / `Recycle bin` are real libraries that can be moved/copied/classified between, while server and frontend refuse to delete their directories; they are listed first in classification menus and hotkey binding.
+- **Resume & skip**: restored the "Skip" action (advance one item without moving files or pushing to undo); per-library classification progress is saved automatically and resumed with a "⏮ Start over" option.
+- **Direct import**: drag files/folders onto a library card or into a library's blank area on desktop to import directly (deduplicated, rescanned automatically); mobile offers import at every library level.
+- **Rename & detailed info**: desktop and mobile preview/context menus add Rename (keeps extension, never overwrites, updates index/ledger) and "ⓘ Details" (name/path/size/resolution/shot time/camera/place/source/media type/modified time/SHA-256 with safe fallbacks).
+- **Auto-start & silent background start**: two settings (off by default) writing the per-user `HKCU\...\Run` value `PhotoSorterAutoStart` (rolls back and reports errors on failure); background start stays in the tray without popping a window (falls back to opening the window if the tray is unavailable).
+- **APK local cache / LAN transfer**: desktop "Download mobile app" downloads the latest APK to the local cache first, then serves it over LAN so phones do not need direct GitHub access; the portable zip also bundles `PhotoSorter-mobile.apk`.
+- **Desktop polish**: Select-all only slides out in multi-select mode; toolbar actions consolidated; "+ Create library" stays accessible; Settings offers three-state theme (system/light/dark), reduced motion, library path, scan and startup switches.
+
 ## Quick start (desktop)
 
-1. Download `PhotoSorter-win-x64.zip` from Releases and extract it anywhere.
+1. Download `PhotoSorter-win-x64.zip` from Releases and extract it anywhere (no installation needed).
 2. Run `PhotoSorter.exe` (or `run.bat` from source).
 3. On first launch you land on the onboarding page: pick a photo/video folder (no directory is created automatically).
-4. The main canvas shows cards for Timeline / Unclassified / Favorites / Categories. Left-click opens a category, right-click renames or shows more actions; the top bar has Add category, Start classifying, Multi-select and Settings.
-5. Click **Mobile connection** in the top bar to see the **pairing code, connection password and QR code**, plus the **Public free signaling / Custom signal server** switch.
+4. The main canvas shows cards for Virtual libraries / Unclassified / Favorites / Recycle bin / your libraries. Left-click opens a level, right-click renames or shows more actions; the top bar offers Feed library, Start classifying, + Create library, Multi-select, Select all and Settings.
+5. Click **Mobile connection** in the top bar to see the **pairing code, connection password and QR code**, plus the **Public free beacon / Custom signal server** switch.
 
-> The open-source desktop build enables mobile access by default (`--lan` + public free signaling with password auth). Set `PHOTO_SORTER_DISABLE_MOBILE=1` to disable mobile access and stay on `127.0.0.1` only.
+> The desktop build enables mobile access by default (`--lan` + public free beacon with password auth). Set `PHOTO_SORTER_DISABLE_MOBILE=1` to disable mobile access and stay on `127.0.0.1` only.
 
 ## Android app
 
-- Download `PhotoSorter-mobile.apk` from Releases (Android 7+; CI produces a debug build signed with the standard Android debug key — build and sign your own release if you need a production signature).
+- Download `PhotoSorter-mobile.apk` from Releases (Android 7+; release asset is a debug build signed with the standard Android debug key — build and sign your own release if you need a production signature).
 - First launch:
   1. On the desktop open **Mobile connection**: you get pairing code + connection password + QR code;
-  2. On the phone tap **📷 Scan QR / Re-scan**, scan the QR on the desktop screen (it contains only signal mode + pairing code, never the password), then type the connection password;
-  3. Or choose **Public free signaling (default)** / **Custom signal server** manually, enter pairing code + password and tap **Connect**.
-- After connecting: browse, view large previews/videos, download originals to `Download/PhotoSorter`, move photos to the desktop recycle bin (mobile is read-only for classification/settings).
-- A floating **📷 Scan / Switch computer** button stays available in mobile pages for re-scanning or switching devices.
+  2. On the phone tap **📷 Scan QR / Re-scan**, scan the QR on the desktop screen (it contains only beacon mode + pairing code, never the password), then type the connection password;
+  3. Or choose **Public free beacon (default)** / **Custom signal server** manually, enter pairing code + password and tap **Connect**.
+- After connecting: browse the desktop library, view large previews/videos, download originals to `Download/PhotoSorter`, move photos to the desktop recycle bin, create categories, classify single/multiple items with undo, rename and view details. High-risk writes (settings, library path, etc.) stay read-only from the phone.
+- A persistent **📷 Scan / Switch computer** button is available for re-scanning or switching devices.
 
-## Public free signaling & privacy
+## Public free beacon & privacy
 
-- Default transport: public free MQTT brokers (e.g. `broker.emqx.io`, `broker.hivemq.com`), no account/private key, automatic multi-broker failover.
-- Wire protocol & encryption (identical across `public_signal.py`, `web/public_signal.js` and `PublicSignalClient.java`):
-  - Topic: `photosorter/v1/<first 24 hex of sha256("ps-topic:" + pairing code)>` — the code itself is never published;
-  - Key: `HKDF-SHA256(ikm=CODE.upper(), salt="photosorter-signal-v1", info="e2e-key", len=32)`;
-  - Envelope: 12-byte random nonce + AES-256-GCM (AAD = topic), wire format `{"v":1,"id":...,"n":...,"c":...}`.
-- Brokers only see anonymous ciphertext. Candidate IPs/ports, SDP/ICE and `udp_offer`/`udp_answer` are all encrypted. Media only flows directly between devices — signal servers never relay photos/videos.
-- Pairing code defaults to a random 12-character value (~60-bit entropy) and can be refreshed on the desktop; legacy 6-digit codes remain accepted.
-- Public free brokers are third-party best-effort services; for maximum reliability run your own signal server (below).
+- Default beacon: public `ntfy.sh` topic `https://ntfy.sh/photosorter-v1` — no account, no private key, no self-hosted server.
+- Topic name = prefix + first 20 hex chars of `sha256("prefix:" + pairing code)`; the pairing code cannot be guessed from the topic. Envelopes published to the topic contain only room registration (candidate addresses, secret hash) and signaling payloads needed to establish encrypted peer-to-peer channels (offer/answer/ICE/UDP envelopes) — **never photos or videos**.
+- Media only flows directly between devices (LAN / IPv6 / native encrypted UDP / WebRTC); no beacon relays media.
+- The connection password (6-digit PIN or custom 4–64 character password) participates in device authentication and key derivation, with brute-force rate limiting; the pairing code is random and high-entropy by default and can be refreshed on the desktop.
+- The public beacon is a third-party best-effort service (`ntfy.sh`); for maximum reliability run your own signal server (below).
 
 ## Custom signal server (optional)
 
-Desktop **Mobile connection** → **Custom signal server** → enter `http://your-server:8799` → **Save & use**. Phone entry page → **Custom signal server** with the same address. Switch back to **Public free signaling** at any time.
+Desktop **Mobile connection** → **Custom signal server** → enter `https://your-bridge.example.com:8799` → **Save & use**. Phone entry page → **Custom signal server** with the same address. Switch back to **Public free beacon** at any time.
 
 Self-host `bridge_server.py` (Python standard library only, in-memory, signaling only):
 
 ```bash
 python bridge_server.py --host 0.0.0.0 --port 8799
-# optional: BRIDGE_STUN_URLS="stun:stun.miwifi.com:3478,stun:stun.chat.bilibili.com:3478"
+# optional: BRIDGE_STUN_URLS="stun:stun.l.google.com:19302,stun:stun.cloudflare.com:3478"
 # optional TURN: BRIDGE_TURN_URLS / BRIDGE_TURN_SECRET
 ```
 
-You can also start the desktop with `--bridge-url http://your-server:8799` or `PHOTO_SORTER_BRIDGE_URL`. The beacon only exchanges addresses/signals; media stays peer-to-peer.
+You can also start the desktop with `--bridge-url https://your-bridge.example.com:8799` or `PHOTO_SORTER_BRIDGE_URL`. The beacon only exchanges addresses/signals; media stays peer-to-peer.
 
 ## QR pairing
 
-- QR codes are rendered locally on the desktop (`web/qr.js`, no external API/CDN). Payload: `photosorter://pair?mode=public&code=XXXX` (custom mode adds `mode=custom&bridge=...`), **never containing the password**.
-- The Android app's **📷 Scan / Re-scan** uses the system camera + local ZXing decoding (asks for camera permission on first use; manual entry remains available if denied). Legacy `http(s)://host/connect?code=...` links are also accepted.
+- QR codes are rendered locally on the desktop (pure local `PSQr` renderer in `web/app.js`, no external API/CDN). Payload: `photosorter://pair?mode=public&code=XXXX` (custom mode adds `mode=custom&bridge=...`), **never containing the password**.
+- The Android app's **📷 Scan / Re-scan** uses the system camera + local pure-Java `QrDecoder` (QR versions 1–10 / ECC M / UTF-8; asks for camera permission on first use; manual entry remains available if denied). Legacy `http(s)://host/connect?code=...` links are also accepted.
 - **Refresh pairing code** refreshes both code and QR; each saved computer profile also has its own **Re-scan** action.
 
 ## Custom password & pairing code
 
 - In desktop **Mobile connection** you can view/copy the pairing code and connection password, and:
   - **Custom connection password**: 4–64 printable ASCII characters (letters/digits/symbols, no spaces), or one-click **Random generate**; saved immediately and persisted in `%LOCALAPPDATA%\PhotoSorter\mobile_identity.json`, while keeping brute-force rate limiting.
-  - **Refresh pairing code**: generates a new 12-character random code and re-registers; re-scan/enter it on the phone.
+  - **Refresh pairing code**: generates a new random high-entropy code and re-registers; re-scan/enter it on the phone.
 - Legacy 6-digit PINs remain valid.
 
-## Multiple computers / auto login
+## Multiple computers / auto login / disconnect
 
 The phone entry page keeps a local **My computers** list (multiple desktops):
 
-- Each profile stores: custom name, signal mode & address, pairing code, remembered password (optional), auto-login flag;
+- Each profile stores: custom name, beacon mode & address, pairing code, remembered password (optional), auto-login flag;
 - Actions: **Switch / Rename / Change password / Re-scan / Delete**;
 - **Remember password** enables password-less reconnect; uncheck it to type the password each time;
-- **Auto login**: a global "Auto login on launch" switch plus a per-computer toggle. When on, launching the app automatically connects the last/default computer; when off, the app stays on the profile list waiting for your choice;
-- The connected mobile page keeps a **📷 Scan / Switch computer** button to return to the profile manager.
-- **Disconnect (`退出连接`)**: a persistent **⏏ Exit connection** button at the top of the mobile page (and inside the connection-status popup opened from the top status/badge) closes the native encrypted tunnel / WebRTC / direct channel, stops heartbeat and auto-reconnect timers, clears temporary session state and connection token, then returns to the profile list (APK) or connect page (browser) with a one-shot manual-exit marker that suppresses auto-login for this visit. Saved computer profiles, names and remembered passwords are kept intact; the next fresh app launch still follows the auto-login switch.
+- **Auto login**: a global "Auto login on launch" switch plus a per-computer toggle;
+- **Disconnect**: persistent **⏏ Exit connection** button closes the native encrypted tunnel / WebRTC / direct channel, stops heartbeat and auto-reconnect timers, clears temporary session state and connection token; saved profiles, names and remembered passwords are kept intact.
 
-## Desktop 5-step mobile remote-connection setup wizard (every step skippable)
+## Phone album backup & virtual libraries
 
-The desktop **Mobile connection** dialog includes a guided wizard at the top, with a persistent hint: **"Every extra layer adds one more fallback path for remote access; skip anything you do not need right now."** Progress dots jump between steps; every step has **Skip / Back / Next** (the last step finishes), and the final page summarizes all 5 layers (**Ready / Not configured / Skipped**). Re-open the wizard anytime via **Setup wizard** to add or change layers later:
-
-1. **Signal server**: defaults to **Public free signaling (E2E encrypted, zero config)**; next to it, **Custom signal server** accepts a self-hosted `bridge_server.py` URL and has a **Test connectivity** button (queries `/bridge/health` and shows service/version/active rooms); saving switches immediately.
-2. **Connection password & pairing-code QR**: set a custom password (4–64 letters/digits/symbols or one-click random), view/refresh the pairing code (used as the signaling encryption key), and show a high-resolution local QR code for the phone — with a reminder to enable "Remember password / Auto login" on the phone.
-3. **Cone NAT IPv4 (native encrypted UDP hole punching)**: shows the native UDP tunnel port, the STUN-discovered public IPv4 mapping (ip:port + STUN server) and public-key fingerprint, explains cone-NAT port prediction in plain words, and gives Windows Firewall self-check tips plus a one-click copyable admin PowerShell rule (`New-NetFirewallRule ... -Protocol UDP -LocalPort <port>`).
-4. **Symmetric NAT IPv4 fallback (optional TURN relay)**: explains that when both sides are behind symmetric NAT, IPv4 hole punching fails and a TURN relay is needed; provides optional TURN server URLs and credentials (`user:pass` static credential, or a shared secret that generates time-limited REST credentials). **Left empty by default and clearly skippable — no private servers are ever hard-coded.** Saving merges the TURN servers into WebRTC `ice_servers` immediately (`POST /api/p2p/turn`, with one-click clear).
-5. **Public IPv6 direct connection (strongest fallback)**: detects local `global_ipv6` addresses; lists them when found, or shows router/ONT IPv6 and firewall guidance plus a copyable `ipconfig /all` command when absent (phone 5G networks usually have public IPv6, which bypasses all IPv4 NAT limits).
-
-The summary page lists each of the 5 layers as **Ready / Not configured / Skipped** and reminds users that extra layers add extra fallbacks and can be configured later via **Setup wizard**.
+- The "📱 Phone album" tab backs up system albums incrementally to `<PC library>/手机备份/<source>/`: batch dedup check first, then streaming upload; the server recomputes the real SHA-256 and deduplicates via a SQLite ledger — duplicates never hit disk and same-name files never overwrite.
+- The desktop parses EXIF (camera/shot time/GPS) or falls back to mtime and exposes virtual libraries by **source / camera / place**; original photos are never modified or deleted.
+- Upload temp files are cleaned before every response, and any residue from a previous crash is cleaned at startup.
 
 ## Native encrypted UDP direct tunnel
 
 - Connection order: LAN IPv4 / global IPv6 direct → native encrypted UDP tunnel → WebRTC P2P.
 - The tunnel (Python `udp_tunnel.py` / Android `NativeUdpTunnel.java`) uses ECDH P-256 + HKDF-SHA256 + AES-256-GCM (Windows CNG / Android native), STUN discovery, dual-stack IPv4/IPv6, port prediction, SACK-multiplexed reliable streams, replay protection and a read-only allowlisted local proxy; the **connection password participates in authentication and key derivation**.
-- If your router blocks inbound traffic, hole punching falls back to IPv6 host-to-host or WebRTC automatically. Windows Firewall may ask to allow Python networking on first launch — allow Private/Public as appropriate. UDP ports are chosen automatically (visible with fingerprint in `/api/p2p/status`).
+- If your router blocks inbound traffic, hole punching falls back to IPv6 host-to-host or WebRTC automatically. Windows Firewall may ask to allow networking on first launch — allow Private/Public as appropriate.
+- Phone and desktop on the same Wi-Fi use LAN direct (fastest); over the internet IPv6 is preferred, then IPv4 hole punching.
 
 ## Build / test from source
 
 ```bash
 pip install -r requirements.txt
-python server.py --port 8795 --lan --no-open   # standalone service (public free signaling + mobile by default)
+python server.py --port 8795 --lan --no-open   # standalone service (public free beacon + mobile by default)
 python client_app.py                            # desktop client (mobile enabled by default)
 run.bat                                         # Windows one-click launcher
 ```
@@ -130,7 +138,7 @@ run.bat                                         # Windows one-click launcher
 Tests (offline/local loopback only):
 
 ```bash
-python -m unittest discover -s tests           # full Python suite (public signal, UDP tunnel, Android Java self-tests, …)
+python -m unittest discover -s tests           # 542 Python tests (frozen packaging, UDP tunnel, Android Java self-tests, public beacon, …)
 python tests\ui_smoke.py                       # Playwright + Edge UI smoke (desktop & mobile flows)
 python tests\verify_clean_export.py            # clean git-archive export + zero private-info hits + standalone run
 ```
@@ -144,12 +152,12 @@ powershell -ExecutionPolicy Bypass -File android\build_apk.ps1
 ```
 
 - APK assets are synced from `web/` and `android/app/src/main/mobile-entry.html` by Gradle `syncWebAssets`; build outputs (`android/app/build`, `android/dist`, APKs…) are git-ignored.
-- `.github/workflows/release.yml` builds `PhotoSorter-win-x64.zip` + `PhotoSorter-mobile.apk` + `SHA256SUMS.txt` on tag pushes.
+- `.github/workflows/release.yml` builds `PhotoSorter-win-x64.zip` (with the APK bundled inside) + `PhotoSorter-mobile.apk` + `SHA256SUMS.txt` on tag pushes.
 
 ## License & disclaimer
 
-- **Ownership & attribution**: PhotoSorter (photo-sorter) is created and maintained by **caixiaokun** (GitHub: [kesvin1](https://github.com/kesvin1)) and is licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE); redistributions must keep this attribution together with the LICENSE and NOTICE files.
-- **Name & marks**: This license does not grant trademark or branding rights to use the project name, logo or author identity; redistributed, modified or derivative versions must be renamed and must not continue using the PhotoSorter / 照片筛选器 name or marks, to avoid confusion with the original.
-- Licensed under [PolyForm Noncommercial License 1.0.0](LICENSE): free for personal and noncommercial use. Commercial use, resale, paid distribution or any profit-making use requires written permission from the author (contact via GitHub Issues).
-- Third-party components and licenses: see [NOTICE.md](NOTICE.md) (qrcode-generator MIT, ZXing core Apache-2.0, Pillow HPND, PyInstaller bootloader, …).
+- **Ownership & attribution**: GuiTu / PhotoSorter (photo-sorter) is created and maintained by **caixiaokun** (GitHub: [kesvin1](https://github.com/kesvin1)) and is licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE); redistributions must keep this attribution together with the LICENSE and NOTICE files.
+- **Name & marks**: This license does not grant trademark or branding rights to use the project name, logo or author identity; redistributed, modified or derivative versions must be renamed and must not continue using the GuiTu / PhotoSorter / 照片筛选器 names or marks, to avoid confusion with the original.
+- Licensed under [PolyForm Noncommercial License 1.0.0](LICENSE): free for personal and noncommercial use. Commercial use, resale, paid distribution or any profit-making use requires written permission from the author (contact via [GitHub Issues](https://github.com/kesvin1/photo-sorter/issues)).
+- Third-party components and licenses: see [NOTICE.md](NOTICE.md) (Python runtime, Pillow, Tcl/Tk, PyInstaller bootloader, AndroidX WebKit, …).
 - The software is provided "as is", without warranty of any kind. Classification/deletion/recycle operations only move or copy files; always back up important data and follow your local laws and regulations.

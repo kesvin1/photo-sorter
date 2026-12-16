@@ -44,6 +44,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import bridge_server  # noqa: E402
+import config as config_mod  # noqa: E402
 import lan_access      # noqa: E402
 import p2p_host        # noqa: E402
 import paths           # noqa: E402
@@ -485,7 +486,7 @@ class BridgeUpgradeTests(unittest.TestCase, HttpMixin):
             self.assertIs(health["turn_enabled"], True)
             text = json.dumps(health)
             self.assertNotIn(turn_secret, text)
-            self.assertNotIn("203.0.113.10", text)
+            self.assertNotIn("8.8.8.8", text)
             self.assertNotIn("turn:", text)
 
             # ttl 下限 60 / 上限 3600 截断
@@ -586,7 +587,8 @@ class BridgeUpgradeTests(unittest.TestCase, HttpMixin):
 class P2PHostUnitTests(unittest.TestCase):
     WRITE_ROUTES = (
         "/api/trash", "/api/trash/restore", "/api/trash/empty", "/api/trash/cleanup",
-        "/api/classify", "/api/classify/batch", "/api/favorite", "/api/undo",
+        "/api/classify", "/api/classify/batch", "/api/classify-batch", "/api/favorite",
+        "/api/undo", "/api/mobile/quick-buttons", "/api/categories/add",
         "/api/category/add", "/api/category/rename",
         "/api/category/delete", "/api/subalbum/add", "/api/subalbum/rename",
         "/api/subalbum/delete", "/api/dir/ensure", "/api/dir/classify",
@@ -614,43 +616,53 @@ class P2PHostUnitTests(unittest.TestCase):
         target, _ = p2p_host.readonly_check("HEAD", "/api/thumb?id=abc&w=120")
         self.assertEqual(target, "/api/thumb?id=abc&w=120")
 
-        # 唯一额外放行：POST /api/trash（安全移入回收站）
-        target, range_value = p2p_host.readonly_check("POST", "/api/trash")
-        self.assertEqual(target, "/api/trash")
-        self.assertIsNone(range_value)
+        # 手机端已鉴权写白名单：精确 POST 路由放行（不接受 query / 尾斜杠 / 编码绕路）
+        for writable in sorted(p2p_host.MOBILE_WRITE_PATHS):
+            target, range_value = p2p_host.readonly_check("POST", writable)
+            self.assertEqual(target, writable)
+            self.assertIsNone(range_value)
+        allowed_posts = {("POST", path) for path in p2p_host.MOBILE_WRITE_PATHS}
+        self.assertIn("/api/favorite", p2p_host.MOBILE_WRITE_PATHS)
 
         # 其余所有写/删/改/设置方法在任意路径（哪怕白名单路径/回收站）一律 403 readonly_mode
         for method in ("POST", "PUT", "DELETE", "PATCH"):
             for path in ("/api/state", "/api/file?id=abc", "/api/trash",
                          "/api/classify", "/api/categories", "/api/undo",
                          "/api/settings", "/api/photo/rename", "/api/dir/delete"):
-                if method == "POST" and path == "/api/trash":
+                if (method, path) in allowed_posts:
                     continue
                 with self.assertRaises(p2p_host.ProxyDenied) as ctx:
                     p2p_host.readonly_check(method, path)
                 self.assertEqual(ctx.exception.status, 403, (method, path))
                 self.assertEqual(ctx.exception.error, "readonly_mode", (method, path))
-        # 回收站清空/还原、移动/复制、分类增删改、setings 等一律 403 readonly_mode
-        for method, path in (
+        # 高危操作严格 403 readonly_mode（合同矩阵 + 路径变体）
+        high_risk = (
             ("POST", "/api/trash/empty"), ("POST", "/api/trash/restore"),
             ("POST", "/api/trash/cleanup"), ("POST", "/api/move"), ("POST", "/api/copy"),
-            ("POST", "/api/classify"), ("POST", "/api/classify/batch"),
-            ("POST", "/api/favorite"), ("POST", "/api/undo"),
-            ("POST", "/api/categories"), ("POST", "/api/categories/add"),
-            ("POST", "/api/categories/rename"), ("POST", "/api/categories/delete"),
-            ("POST", "/api/category/add"), ("POST", "/api/category/rename"),
-            ("POST", "/api/category/delete"), ("POST", "/api/subalbum/add"),
-            ("POST", "/api/subalbum/rename"), ("POST", "/api/subalbum/delete"),
-            ("POST", "/api/photo/rename"), ("POST", "/api/dir/rename"),
-            ("POST", "/api/dir/delete"), ("POST", "/api/dir/classify"),
-            ("POST", "/api/dir/favorite"), ("POST", "/api/feed"),
-            ("POST", "/api/feed/upload"), ("POST", "/api/library"),
-            ("POST", "/api/settings"), ("POST", "/api/settings/preview"),
-            ("POST", "/api/refresh"), ("POST", "/api/slot/remove"),
+            ("POST", "/api/categories"), ("POST", "/api/categories/rename"),
+            ("POST", "/api/categories/delete"), ("POST", "/api/category/add"),
+            ("POST", "/api/category/rename"), ("POST", "/api/category/delete"),
+            ("POST", "/api/subalbum/add"), ("POST", "/api/subalbum/rename"),
+            ("POST", "/api/subalbum/delete"),
+            ("POST", "/api/dir/rename"), ("POST", "/api/dir/delete"),
+            ("POST", "/api/dir/classify"), ("POST", "/api/dir/favorite"),
+            ("POST", "/api/dir/ensure"), ("POST", "/api/feed"),
+            ("POST", "/api/library"),
+            ("POST", "/api/library/pick"), ("POST", "/api/settings"),
+            ("POST", "/api/settings/preview"), ("POST", "/api/refresh"),
+            ("POST", "/api/slot/remove"), ("POST", "/api/shortcuts"),
+            ("POST", "/api/p2p/auth"), ("POST", "/api/p2p/proxy"),
+            ("POST", "/api/p2p/start"), ("POST", "/api/p2p/reset-code"),
+            ("POST", "/api/p2p/refresh"), ("POST", "/api/p2p/host-event"),
+            ("POST", "/api/lan/auth"), ("POST", "/api/lan/bridge/register"),
             ("POST", "/api/trash?x=1"), ("POST", "/api/trash/"),
-            ("POST", "/api/%74rash"), ("POST", "/api/state/../trash"),
+            ("POST", "/api/classify?x=1"), ("POST", "/api/classify/"),
+            ("POST", "/api/%74rash"), ("POST", "/api/%63lassify"),
+            ("POST", "/api/state/../trash"), ("POST", "/api/state/../classify"),
             ("DELETE", "/api/trash"), ("PUT", "/api/trash"), ("PATCH", "/api/trash"),
-        ):
+            ("DELETE", "/api/classify"), ("PUT", "/api/undo"),
+        )
+        for method, path in high_risk:
             with self.assertRaises(p2p_host.ProxyDenied) as ctx:
                 p2p_host.readonly_check(method, path)
             self.assertEqual(ctx.exception.status, 403, (method, path))
@@ -675,6 +687,21 @@ class P2PHostUnitTests(unittest.TestCase):
             self.assertIn(ctx.exception.status, (400, 413))
         self.assertEqual(p2p_host.validate_trash_body(b'{"ids":["abc"], "extra":1}'),
                          b'{"ids":["abc"]}')
+        # 其它白名单 POST 请求体：统一 JSON 对象 + 体积上限（/api/undo 允许空体）
+        self.assertEqual(p2p_host.validate_write_body("/api/undo", b""), b"")
+        self.assertEqual(p2p_host.validate_write_body("/api/undo", b"{}"), b"{}")
+        for target in ("/api/classify", "/api/classify/batch", "/api/classify-batch",
+                       "/api/categories/add", "/api/mobile/quick-buttons"):
+            for bad in (b"", b"not-json", b"[]", b'"x"'):
+                with self.assertRaises(p2p_host.ProxyDenied) as ctx:
+                    p2p_host.validate_write_body(target, bad)
+                self.assertEqual(ctx.exception.status, 400, (target, bad))
+            with self.assertRaises(p2p_host.ProxyDenied) as ctx:
+                p2p_host.validate_write_body(
+                    target, b"x" * (p2p_host.MAX_TRASH_BODY_BYTES + 1))
+            self.assertEqual(ctx.exception.status, 413, target)
+            self.assertEqual(p2p_host.validate_write_body(target, b'{"a": 1}'),
+                             b'{"a":1}')
 
         # 非法 Range 头 400（防 CRLF 注入）
         with self.assertRaises(p2p_host.ProxyDenied) as ctx:
@@ -731,9 +758,10 @@ class P2PHostUnitTests(unittest.TestCase):
         self.assertEqual(ctx.exception.status, 401)
         target, _range = proxy.check_access("c1", "GET", "/api/state")
         self.assertEqual(target, "/api/state")
-        target, _range = proxy.check_access("c1", "POST", "/api/trash")
-        self.assertEqual(target, "/api/trash")
-        # 已登录也不允许其它写
+        for writable in sorted(p2p_host.MOBILE_WRITE_PATHS):
+            target, _range = proxy.check_access("c1", "POST", writable)
+            self.assertEqual(target, writable)
+        # 已登录也不允许其它写（高危操作仍 403 readonly_mode）
         for method, path in (("POST", "/api/state"), ("POST", "/api/trash/empty"),
                              ("POST", "/api/trash/restore"), ("POST", "/api/move"),
                              ("POST", "/api/copy"), ("POST", "/api/settings")):
@@ -868,16 +896,54 @@ class P2PHostUnitTests(unittest.TestCase):
                     proxy.fetch_bytes("c1", "POST", "/api/trash", body=bad_body)
                 self.assertEqual(ctx.exception.status, 400, bad_body)
             self.assertEqual(len(seen), before_bad)
-            # 其它写/删/清空/还原/移动/复制/设置等在到达上游前就 403 readonly_mode
+            # 已鉴权手机整理的其它白名单 POST：转发给上游（同样带同源头 + X-PhotoSorter）
+            for path, payload in (
+                    ("/api/categories/add", {"name": "x"}),
+                    ("/api/classify", {"id": "i", "hotkey": "1"}),
+                    ("/api/classify/batch", {"ids": ["i"], "hotkey": "1"}),
+                    ("/api/classify-batch", {"ids": ["i"], "hotkey": "1"}),
+                    ("/api/undo", {}),
+                    ("/api/mobile/quick-buttons", {"mobile_quick_buttons": []})):
+                status, _headers, body = proxy.fetch_bytes(
+                    "c1", "POST", path, body=json.dumps(payload).encode("utf-8"))
+                self.assertEqual(status, 200, path)
+                entry = seen[-1]
+                self.assertEqual(entry[0], "POST", path)
+                self.assertEqual(entry[1], path)
+                self.assertEqual(json.loads(entry[2].decode("utf-8")), payload)
+                self.assertEqual(entry[3], "1")
+                self.assertEqual(entry[4], "http://127.0.0.1:%d" % port)
+            # /api/undo 允许空请求体
+            status, _headers, _body = proxy.fetch_bytes("c1", "POST", "/api/undo", body=b"")
+            self.assertEqual(status, 200)
+            self.assertEqual(seen[-1][2], b"")
+            # 白名单 POST 的非法请求体在到达上游前就 400
+            before_bad = len(seen)
+            for target in ("/api/classify", "/api/classify/batch", "/api/classify-batch",
+                           "/api/categories/add", "/api/mobile/quick-buttons"):
+                for bad_body in (b"", b"not-json", b"[]"):
+                    with self.assertRaises(p2p_host.ProxyDenied) as ctx:
+                        proxy.fetch_bytes("c1", "POST", target, body=bad_body)
+                    self.assertEqual(ctx.exception.status, 400, (target, bad_body))
+            self.assertEqual(len(seen), before_bad)
+            # 其它高危写/删/清空/还原/移动/复制/设置等在到达上游前就 403 readonly_mode
             before = len(seen)
             for method, path, body in (
-                    ("POST", "/api/trash/empty", b"{}"),
+                    ("POST", "/api/trash/empty", b'{"confirm":true}'),
                     ("POST", "/api/trash/restore", b'{"ids":["x"]}'),
                     ("POST", "/api/move", b'{"ids":["x"],"target":"y"}'),
                     ("POST", "/api/copy", b'{"ids":["x"],"target":"y"}'),
-                    ("POST", "/api/categories/add", b'{"name":"x"}'),
+                    ("POST", "/api/categories", b'{"categories":[]}'),
+                    ("POST", "/api/category/add", b'{"name":"x"}'),
+                    ("POST", "/api/category/delete", b'{"slot":"1"}'),
                     ("POST", "/api/categories/rename", b'{"name":"x"}'),
                     ("POST", "/api/settings", b"{}"),
+                    ("POST", "/api/library", b'{"path":"C:/"}'),
+                    ("POST", "/api/feed", b'{"paths":["C:/x"]}'),
+                    ("POST", "/api/shortcuts", b"{}"),
+                    ("POST", "/api/dir/delete", b'{"rel":"x"}'),
+                    ("POST", "/api/p2p/start", b'{"bridge_url":"http://x"}'),
+                    ("POST", "/api/p2p/proxy", b"{}"),
                     ("DELETE", "/api/file?id=x", None), ("PUT", "/api/state", b"{}"),
                     ("PATCH", "/api/settings", b"{}"),
                     ("GET", "/api/trash", None), ("GET", "/api/lan/info", None)):
@@ -886,6 +952,121 @@ class P2PHostUnitTests(unittest.TestCase):
                 self.assertEqual(ctx.exception.status, 403, (method, path))
                 self.assertEqual(ctx.exception.error, "readonly_mode", (method, path))
             self.assertEqual(len(seen), before)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join(timeout=3)
+
+    def test_feed_upload_query_binary_body_and_large_payload(self):
+        """Item 116 P2 回归：带 query 的 /api/feed/upload 按二进制上传处理（>256KB 走 32MB 上限）。"""
+        import base64 as _b64
+        import io as _io
+
+        path = ("/api/feed/upload?name=big.png&target=%E6%9C%AA%E5%88%86%E7%B1%BB&refresh=1")
+        # 1) 白名单允许 query 且原样放行
+        target_ok, rng = p2p_host.readonly_check("POST", path)
+        self.assertEqual(target_ok, path)
+        self.assertIsNone(rng)
+        # 2) validate_write_body 按 base path 识别二进制，300KB 不被 256KB JSON 上限拦
+        big = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 1200
+        self.assertGreater(len(big), 256 * 1024)
+        self.assertEqual(p2p_host.validate_write_body(path, big), big)
+        # 3) 32MB 上限仍生效（临时缩小上限验证 413）
+        old_limit = p2p_host.MAX_BACKUP_BODY_BYTES
+        try:
+            p2p_host.MAX_BACKUP_BODY_BYTES = 4096
+            with self.assertRaises(p2p_host.ProxyDenied) as ctx:
+                p2p_host.validate_write_body(path, b"x" * 4097)
+            self.assertEqual(ctx.exception.status, 413)
+        finally:
+            p2p_host.MAX_BACKUP_BODY_BYTES = old_limit
+
+        seen = []
+
+        class UploadUpstream(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(n) if n else b""
+                seen.append((self.path, dict(self.headers.items()), raw))
+                body = json.dumps({
+                    "ok": True, "path": self.path, "len": len(raw),
+                    "filename": self.headers.get("X-PS-Filename"),
+                    "source": self.headers.get("X-PS-Source"),
+                    "content_type": self.headers.get("Content-Type"),
+                    "x_photo": self.headers.get("X-PhotoSorter"),
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), UploadUpstream)
+        httpd.daemon_threads = True
+        port = int(httpd.server_address[1])
+        thread = threading.Thread(target=httpd.serve_forever,
+                                  kwargs={"poll_interval": 0.03}, daemon=True)
+        thread.start()
+        try:
+            lan = lan_access.LanAccess(enabled=False, pin="246810", clock=time.time)
+            sessions = p2p_host.P2PSessionManager(lan=lan)
+            proxy = p2p_host.P2PProxy(sessions, upstream_port=port)
+            self.assertTrue(sessions.authenticate("c1", "246810")["ok"])
+            # fetch_bytes 走真实 HTTP 转发：query 保留、二进制体完整、上传头转发、不误判 JSON
+            headers = {"X-PS-Filename": "big.png", "X-PS-Source": "相机"}
+            status, _hs, body = proxy.fetch_bytes("c1", "POST", path,
+                                                 headers=headers, body=big)
+            self.assertEqual(status, 200, body[:300])
+            data = json.loads(body.decode("utf-8"))
+            self.assertTrue(data["ok"])
+            self.assertEqual(data["path"], path)
+            self.assertEqual(data["len"], len(big))
+            self.assertEqual(data["filename"], "big.png")
+            self.assertEqual(data["x_photo"], "1")
+            self.assertEqual(data["content_type"], "application/octet-stream")
+            self.assertEqual(seen[-1][0], path)
+            self.assertEqual(seen[-1][2], big)
+            self.assertEqual(seen[-1][1].get("X-PS-Filename"), "big.png")
+            # _decode_proxy_body（webrtc-host base64 路径）同样按二进制放行 >256KB
+            decoded = proxy._decode_proxy_body(
+                {"body_b64": _b64.b64encode(big).decode("ascii")}, "POST", path)
+            self.assertEqual(decoded, big)
+            # serve_proxy（宿主页转发入口）上传头正确转发
+            class FakeHandler:
+                def __init__(self):
+                    self.wfile = _io.BytesIO()
+                    self.headers_out = {}
+                    self.status = 0
+                    self.close_connection = False
+
+                def send_response(self, code):
+                    self.status = int(code)
+
+                def send_header(self, k, v):
+                    self.headers_out[k] = v
+
+                def end_headers(self):
+                    return
+
+            fh = FakeHandler()
+            small = b"\x89PNG\r\n\x1a\n" + b"s" * 64
+            proxy.serve_proxy(fh, {
+                "client_id": "c1", "method": "POST", "path": path,
+                "headers": {"X-PS-Filename": "small.png", "X-PS-Source": "相机"},
+                "body_b64": _b64.b64encode(small).decode("ascii"),
+            })
+            self.assertEqual(fh.status, 200)
+            meta = json.loads(_b64.b64decode(
+                fh.headers_out[p2p_host.PROXY_META_HEADER]).decode("utf-8"))
+            self.assertEqual(meta["status"], 200)
+            self.assertEqual(seen[-1][0], path)
+            self.assertEqual(seen[-1][1].get("Content-Type"), "application/octet-stream")
+            self.assertEqual(seen[-1][1].get("X-PS-Filename"), "small.png")
+            self.assertEqual(seen[-1][2], small)
+            self.assertEqual(json.loads(fh.wfile.getvalue().decode("utf-8"))["len"], len(small))
         finally:
             httpd.shutdown()
             httpd.server_close()
@@ -945,13 +1126,19 @@ class P2PHostUnitTests(unittest.TestCase):
             self.assertEqual(len(stored), 1)
             self.assertFalse((lib / "a.jpg").exists())
             self.assertTrue((lib / "b.jpg").is_file())
-            # 依然严格拒绝清空/还原/移动/复制/分类/设置等写接口
+            # 依然严格拒绝清空/还原/移动/复制/批量保存/设置/高危接口
             for method, path, body in (
                     ("POST", "/api/trash/empty", b'{"confirm":true}'),
                     ("POST", "/api/trash/restore", json.dumps({"ids": [id_a]}).encode()),
                     ("POST", "/api/move", json.dumps({"ids": [id_b], "target": "x"}).encode()),
                     ("POST", "/api/copy", json.dumps({"ids": [id_b], "target": "x"}).encode()),
-                    ("POST", "/api/categories/add", b'{"name":"x","hotkey":"2"}'),
+                    ("POST", "/api/categories", b'{"categories":[]}'),
+                    ("POST", "/api/category/add", b'{"name":"x","hotkey":"2"}'),
+                    ("POST", "/api/category/delete", b'{"slot":"1"}'),
+                    ("POST", "/api/dir/delete", b'{"rel":"x"}'),
+                    ("POST", "/api/feed", b'{"paths":["C:/x"]}'),
+                    ("POST", "/api/shortcuts", b"{}"),
+                    ("POST", "/api/library", b'{"path":"C:/"}'),
                     ("POST", "/api/categories/rename", b'{"slot":"1","name":"y"}'),
                     ("POST", "/api/settings", b'{"retention_days":7}')):
                 with self.assertRaises(p2p_host.ProxyDenied) as ctx:
@@ -960,6 +1147,202 @@ class P2PHostUnitTests(unittest.TestCase):
                 self.assertEqual(ctx.exception.error, "readonly_mode", (method, path))
             self.assertEqual(state.counts()["total"], 1)
             self.assertEqual(len([p for p in (trash_dir / "files").iterdir() if p.is_file()]), 1)
+        finally:
+            if httpd is not None:
+                httpd.shutdown()
+                httpd.server_close()
+            if thread is not None:
+                thread.join(timeout=3)
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_proxy_mobile_actions_quick_buttons_and_high_risk_matrix(self):
+        """P2P 已鉴权白名单：动作快捷键/批量/撤回/加分类/快捷按钮放行，高危操作 403 且无副作用。"""
+        tmp = Path(tempfile.mkdtemp(prefix="photo-p2p-actions-"))
+        httpd = None
+        thread = None
+        try:
+            home = tmp / "home"
+            lib = tmp / "lib"
+            lib.mkdir()
+            paths.ensure_app_dirs(home)
+            for name in ("a.jpg", "b.png", "c.webp"):
+                (lib / name).write_bytes(b"\x89PNG\r\n\x1a\n" + name.encode() * 3)
+            state = server.AppState(paths.config_file(home), home,
+                                    log=lambda _m: None, load_last=False)
+            state.open_library(str(lib))
+            state.save_categories([
+                {"name": "人物", "folder": "人物", "hotkey": "1"},
+                {"name": "删除", "folder": config_mod.ACTION_TRASH, "hotkey": "2"},
+                {"name": "不分类", "folder": config_mod.ACTION_SKIP, "hotkey": "3"},
+            ])
+            ids = {p.rel: p.to_dict()["id"] for p in state.photos}
+            httpd = server.make_server(state, port=0)
+            httpd.handle_error = lambda *args, **kwargs: None
+            port = int(httpd.server_address[1])
+            thread = threading.Thread(target=httpd.serve_forever,
+                                      kwargs={"poll_interval": 0.05}, daemon=True)
+            thread.start()
+            lan = lan_access.LanAccess(enabled=False, pin="654321", clock=time.time)
+            sessions = p2p_host.P2PSessionManager(lan=lan)
+            proxy = p2p_host.P2PProxy(sessions, upstream_port=port)
+
+            def call(method, path, body=None):
+                status, _headers, raw = proxy.fetch_bytes(
+                    "c1", method, path,
+                    body=None if body is None else json.dumps(body).encode("utf-8"))
+                return status, json.loads(raw.decode("utf-8") or "{}")
+
+            # 未鉴权：所有白名单写接口（以及高危接口）一律 401 auth_required，不触达上游
+            for writable in sorted(p2p_host.MOBILE_WRITE_PATHS):
+                with self.assertRaises(p2p_host.ProxyDenied) as ctx:
+                    proxy.fetch_bytes("c1", "POST", writable, body=b"{}")
+                self.assertEqual(ctx.exception.status, 401, writable)
+                self.assertEqual(ctx.exception.error, "auth_required", writable)
+            with self.assertRaises(p2p_host.ProxyDenied) as ctx:
+                proxy.fetch_bytes("c1", "POST", "/api/settings", body=b"{}")
+            self.assertEqual(ctx.exception.status, 401)
+            self.assertTrue(sessions.authenticate("c1", "654321")["ok"])
+
+            # 高危操作矩阵：已鉴权也严格 403 readonly_mode，且不产生任何副作用
+            cfg_before = paths.config_file(home).read_text(encoding="utf-8")
+            high_risk = (
+                ("/api/trash/empty", {"confirm": True}),
+                ("/api/trash/restore", {"ids": ["x"]}),
+                ("/api/trash/cleanup", {"confirm": True}),
+                ("/api/settings", {"retention_days": 1}),
+                ("/api/library", {"path": str(tmp)}),
+                ("/api/category/delete", {"slot": "1"}),
+                ("/api/category/rename", {"slot": "1", "name": "改"}),
+                ("/api/category/add", {"name": "私加"}),
+                ("/api/categories", {"categories": []}),
+                ("/api/dir/delete", {"rel": "人物"}),
+                ("/api/feed", {"paths": [str(tmp)]}),
+                ("/api/shortcuts", {}),
+                ("/api/subalbum/add", {"parent": "人物", "name": "子"}),
+                ("/api/slot/remove", {"slot": "1"}),
+                ("/api/refresh", {}),
+                ("/api/p2p/start", {"bridge_url": "http://127.0.0.1:9"}),
+                ("/api/p2p/reset-code", {}),
+            )
+            for path, payload in high_risk:
+                with self.assertRaises(p2p_host.ProxyDenied) as ctx:
+                    proxy.fetch_bytes("c1", "POST", path,
+                                      body=json.dumps(payload).encode("utf-8"))
+                self.assertEqual(ctx.exception.status, 403, path)
+                self.assertEqual(ctx.exception.error, "readonly_mode", path)
+            self.assertEqual(state.counts()["total"], 3)
+            self.assertEqual([c["folder"] for c in state.categories],
+                             ["人物", config_mod.ACTION_TRASH, config_mod.ACTION_SKIP])
+            self.assertEqual(state.config.retention_days, 14)
+            self.assertEqual(paths.config_file(home).read_text(encoding="utf-8"), cfg_before)
+
+            # 收藏（新增白名单）：已鉴权 P2P 放行，副本进收藏夹原图保留；/api/undo 只删副本
+            status, data = call("POST", "/api/favorite", {"ids": [ids["b.png"]]})
+            self.assertEqual(status, 200, data)
+            self.assertEqual(len(data.get("copied") or []), 1, data)
+            self.assertTrue((lib / "b.png").is_file())
+            self.assertTrue((lib / "收藏夹" / "b.png").is_file())
+            status, undo = call("POST", "/api/undo", {})
+            self.assertEqual(status, 200, undo)
+            self.assertEqual(undo.get("undone"), "copy_batch")
+            self.assertFalse((lib / "收藏夹" / "b.png").exists())
+            self.assertTrue((lib / "b.png").is_file())
+
+            # Item 115：__action:skip 已恢复——只跳过，不移动文件、不压撤回栈，并记录断点
+            status, data = call("POST", "/api/classify", {"id": ids["a.jpg"], "hotkey": "3"})
+            self.assertEqual(status, 200, data)
+            self.assertEqual(data.get("action"), config_mod.ACTION_SKIP)
+            status, data = call("POST", "/api/classify",
+                                {"id": ids["b.png"], "target": config_mod.ACTION_SKIP})
+            self.assertEqual(status, 200, data)
+            self.assertEqual(data.get("action"), config_mod.ACTION_SKIP)
+            status, data = call("POST", "/api/classify-batch",
+                                {"ids": [ids["a.jpg"], ids["b.png"]],
+                                 "target": config_mod.ACTION_SKIP})
+            self.assertEqual(status, 200, data)
+            self.assertEqual(data.get("action"), config_mod.ACTION_SKIP)
+            self.assertEqual(state.undo.depth(), 0)
+            self.assertTrue((lib / "a.jpg").is_file() and (lib / "b.png").is_file())
+
+            # 普通归类 + /api/undo（空请求体也接受）
+            status, data = call("POST", "/api/classify",
+                                {"id": ids["a.jpg"], "hotkey": "1", "mode": "move"})
+            self.assertEqual(status, 200, data)
+            self.assertTrue((lib / "人物" / "a.jpg").is_file())
+            self.assertFalse((lib / "a.jpg").exists())
+            status, data = call("POST", "/api/undo", None)
+            self.assertEqual(status, 200, data)
+            self.assertTrue((lib / "a.jpg").is_file())
+            self.assertEqual(state.undo.depth(), 0)
+
+            # 新增分类（保留动作槽位）+ 手机 5 按钮持久化 + /api/state 回显
+            status, data = call("POST", "/api/categories/add", {"name": "风景", "hotkey": "4"})
+            self.assertEqual(status, 200, data)
+            self.assertIn("风景", [c["name"] for c in state.categories])
+            self.assertEqual([c["folder"] for c in state.categories][:2],
+                             ["人物", config_mod.ACTION_TRASH])
+            status, data = call("POST", "/api/mobile/quick-buttons", {
+                "mobile_quick_buttons": [
+                    {"target": "人物", "label": "人物"},
+                    {"target": "风景", "label": "风景"},
+                    {"target": config_mod.ACTION_TRASH, "label": "删除"},
+                    {"target": config_mod.ACTION_SKIP, "label": "跳过"},
+                    {"target": "人物", "label": "人物2"},
+                ]})
+            self.assertEqual(status, 200, data)
+            self.assertTrue(data["ok"])
+            self.assertEqual(len(data["mobile_quick_buttons"]), 5)
+            self.assertEqual(data["mobile_quick_buttons"][3]["target"],
+                             config_mod.ACTION_SKIP)
+            persisted = json.loads(paths.config_file(home).read_text(encoding="utf-8"))
+            self.assertEqual(persisted["mobile_quick_buttons"][2]["target"],
+                             config_mod.ACTION_TRASH)
+            self.assertEqual(persisted["mobile_quick_buttons"][3]["target"],
+                             config_mod.ACTION_SKIP)
+            status, state_data = call("GET", "/api/state")
+            self.assertEqual(status, 200)
+            self.assertEqual(len(state_data["mobile_quick_buttons"]), 5)
+            # 超 5 个由服务端 400 校验拒绝；代理层非法 JSON 400 不触达上游
+            status, data = call("POST", "/api/mobile/quick-buttons", {
+                "mobile_quick_buttons":
+                    [{"target": "人物", "label": "x"}] * 6})
+            self.assertEqual(status, 400, data)
+            self.assertFalse(data["ok"])
+
+            # __action:trash（快捷键）→ 进回收站且可 /api/undo 撤回
+            status, data = call("POST", "/api/classify", {"id": ids["c.webp"], "hotkey": "2"})
+            self.assertEqual(status, 200, data)
+            self.assertEqual(data.get("action"), config_mod.ACTION_TRASH)
+            self.assertEqual(len(data.get("trashed") or []), 1)
+            self.assertFalse((lib / "c.webp").exists())
+            self.assertTrue((lib / ".photo-sorter-trash" / "index.json").is_file())
+            self.assertEqual(state.undo.depth(), 1)
+            status, data = call("POST", "/api/undo", {})
+            self.assertEqual(status, 200, data)
+            self.assertEqual(data.get("undone"), "trash")
+            self.assertTrue((lib / "c.webp").is_file())
+            self.assertEqual(state.undo.depth(), 0)
+
+            # 批量归类（/api/classify-batch 别名）与批量删除动作 + 撤回
+            status, data = call("POST", "/api/classify-batch", {
+                "ids": [ids["a.jpg"], ids["b.png"]], "hotkey": "1", "mode": "move"})
+            self.assertEqual(status, 200, data)
+            self.assertEqual(len(data.get("moved") or []), 2)
+            self.assertEqual(state.undo.depth(), 1)
+            status, data = call("POST", "/api/undo", {})
+            self.assertEqual(status, 200, data)
+            self.assertTrue((lib / "a.jpg").is_file() and (lib / "b.png").is_file())
+            self.assertEqual(state.undo.depth(), 0)
+            status, data = call("POST", "/api/classify/batch", {
+                "ids": [ids["a.jpg"], ids["b.png"]], "target": config_mod.ACTION_TRASH})
+            self.assertEqual(status, 200, data)
+            self.assertEqual(data.get("action"), config_mod.ACTION_TRASH)
+            self.assertEqual(len(data.get("trashed") or []), 2)
+            self.assertFalse((lib / "a.jpg").exists())
+            self.assertFalse((lib / "b.png").exists())
+            status, data = call("POST", "/api/undo", {})
+            self.assertEqual(status, 200, data)
+            self.assertTrue((lib / "a.jpg").is_file() and (lib / "b.png").is_file())
         finally:
             if httpd is not None:
                 httpd.shutdown()
@@ -1180,12 +1563,39 @@ class LanApkDirectCorsTests(unittest.TestCase, HttpMixin):
         self.assertFalse((self.lib / "a.jpg").exists())
         self.assertTrue((self.lib / ".photo-sorter-trash" / "index.json").is_file())
 
-        # 即使带有效 Bearer，跨源也只允许 POST /api/trash：其它写一律 403
+        # 有效 Bearer 跨源 POST /api/favorite（新增白名单）→ 200 进收藏夹、原图保留；undo 删副本
+        status, hs, raw = self.request(
+            "POST", "/api/favorite", {"ids": [id_b]},
+            headers={"Origin": apk, "Authorization": "Bearer " + token,
+                     "X-PhotoSorter": "1", "Content-Type": "application/json"})
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(hs.get("access-control-allow-origin"), apk)
+        fav_data = json.loads(raw.decode("utf-8"))
+        self.assertTrue(fav_data.get("ok"), fav_data)
+        self.assertEqual(len(fav_data.get("copied") or []), 1, fav_data)
+        self.assertTrue((self.lib / "b.jpg").is_file())
+        self.assertTrue((self.lib / "收藏夹" / "b.jpg").is_file())
+        status, _hs, raw = self.request(
+            "POST", "/api/undo", {},
+            headers={"Origin": apk, "Authorization": "Bearer " + token,
+                     "X-PhotoSorter": "1", "Content-Type": "application/json"})
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(json.loads(raw.decode("utf-8")).get("undone"), "copy_batch")
+        self.assertFalse((self.lib / "收藏夹" / "b.jpg").exists())
+        self.assertTrue((self.lib / "b.jpg").is_file())
+
+        # 即使带有效 Bearer，跨源高危写操作仍一律 403（只放行手机整理白名单）
         for path, payload in (
-                ("/api/classify", {"id": id_b, "target": "x"}),
-                ("/api/favorite", {"ids": [id_b]}),
                 ("/api/trash/empty", {"confirm": True}),
+                ("/api/trash/restore", {"ids": [id_b]}),
+                ("/api/trash/cleanup", {"confirm": True}),
                 ("/api/settings", {"retention_days": 7}),
+                ("/api/library", {"path": "C:/"}),
+                ("/api/category/delete", {"slot": "1"}),
+                ("/api/dir/delete", {"rel": "x"}),
+                ("/api/feed", {"paths": ["C:/x"]}),
+                ("/api/shortcuts", {}),
+                ("/api/p2p/start", {"bridge_url": "http://127.0.0.1:9"}),
                 ("/api/categories", {"categories": []})):
             status, _hs, raw = self.request(
                 "POST", path, payload,
@@ -1206,6 +1616,206 @@ class LanApkDirectCorsTests(unittest.TestCase, HttpMixin):
             headers={"Content-Type": "application/json",
                      "Authorization": "Bearer " + token})
         self.assertEqual(status, 403)
+
+
+    def test_mobile_authenticated_write_allowlist_vs_high_risk_matrix(self):
+        """APK 跨源 Bearer 写闸门：已鉴权放行手机整理白名单，高危操作仍 403，未鉴权 401/403。"""
+        apk = lan_access.APK_ORIGIN
+        status, _hs, raw = self.request(
+            "POST", "/api/lan/auth", {"pin": "135790"},
+            headers={"Origin": apk, "Content-Type": "application/json"})
+        self.assertEqual(status, 200, raw)
+        token = json.loads(raw.decode("utf-8"))["token"]
+        photo_by_rel = {p.to_dict()["rel"]: p.to_dict()["id"] for p in self.state.photos}
+        id_a = photo_by_rel["a.jpg"]
+        id_b = photo_by_rel["b.jpg"]
+        auth = {"Origin": apk, "Authorization": "Bearer " + token}
+        auth_x = dict(auth, **{"X-PhotoSorter": "1"})
+
+        def post(path, payload, headers=None):
+            h = dict(auth if headers is None else headers)
+            if payload is not None:
+                h.setdefault("Content-Type", "application/json")
+            status, hs, raw = self.request("POST", path, payload, headers=h)
+            try:
+                data = json.loads(raw.decode("utf-8") or "{}")
+            except Exception:                                   # noqa: BLE001
+                data = {}
+            return status, data
+
+        # 同源 LAN 未鉴权：白名单写接口也仍一律 401 auth_required
+        same = {"X-PhotoSorter": "1",
+                "Origin": "http://127.0.0.1:%d" % self.port}
+        for path in sorted(p2p_host.MOBILE_WRITE_PATHS):
+            status, _hs, raw = self.request("POST", path, {"x": 1}, headers=same)
+            self.assertEqual(status, 401, path)
+            self.assertTrue(json.loads(raw.decode("utf-8") or "{}").get("auth_required"),
+                            path)
+        # APK 跨源无 Bearer：全部 403（跨站写闸门，不降级、不改状态）
+        for path in sorted(p2p_host.MOBILE_WRITE_PATHS):
+            status, _hs, raw = self.request(
+                "POST", path, {"x": 1},
+                headers={"Origin": apk, "X-PhotoSorter": "1",
+                         "Content-Type": "application/json"})
+            self.assertEqual(status, 403, (path, raw))
+
+        # 有效 Bearer + APK Origin（不带 X-PhotoSorter 也放行，Bearer 本身防 CSRF）
+        status, data = post("/api/categories/add", {"name": "人物", "hotkey": "1"})
+        self.assertEqual(status, 200, data)
+        self.assertTrue(data["ok"])
+        self.assertIn("人物", [c["name"] for c in self.state.categories])
+
+        status, data = post("/api/mobile/quick-buttons", {
+            "mobile_quick_buttons": [
+                {"target": "人物", "label": "人物"},
+                {"target": config_mod.ACTION_TRASH, "label": "删除"},
+                {"target": config_mod.ACTION_SKIP, "label": "跳过"},
+            ]})
+        self.assertEqual(status, 200, data)
+        self.assertTrue(data["ok"])
+        self.assertEqual(len(data["mobile_quick_buttons"]), 3)
+        self.assertEqual(data["mobile_quick_buttons"][1]["target"],
+                         config_mod.ACTION_TRASH)
+        self.assertEqual(data["mobile_quick_buttons"][2]["target"],
+                         config_mod.ACTION_SKIP)
+
+        # 动作快捷键（Item 115：__action:skip 已恢复为合法动作目标并保留）
+        self.state.save_categories([
+            {"name": "人物", "folder": "人物", "hotkey": "1"},
+            {"name": "删除", "folder": config_mod.ACTION_TRASH, "hotkey": "2"},
+            {"name": "不分类", "folder": config_mod.ACTION_SKIP, "hotkey": "3"},
+        ])
+        self.assertEqual([c["folder"] for c in self.state.categories],
+                         ["人物", config_mod.ACTION_TRASH, config_mod.ACTION_SKIP])
+        # Item 115：快捷键 3 = 跳过（不移动文件，只记断点）
+        status, data = post("/api/classify", {"id": id_a, "hotkey": "3"})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data.get("action"), config_mod.ACTION_SKIP)
+        self.assertTrue((self.lib / "a.jpg").is_file())
+        status, data = post("/api/classify", {"id": id_a, "hotkey": "2"})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data.get("action"), config_mod.ACTION_TRASH)
+        self.assertEqual(len(data.get("trashed") or []), 1)
+        self.assertFalse((self.lib / "a.jpg").exists())
+        status, data = post("/api/undo", {})
+        self.assertEqual(status, 200, data)
+        self.assertTrue((self.lib / "a.jpg").is_file())
+        # 批量别名 + 撤销
+        status, data = post("/api/classify-batch", {"ids": [id_b], "hotkey": "1"})
+        self.assertEqual(status, 200, data)
+        self.assertTrue((self.lib / "人物" / "b.jpg").is_file())
+        status, data = post("/api/undo", {})
+        self.assertEqual(status, 200, data)
+        self.assertTrue((self.lib / "b.jpg").is_file())
+        # 普通删除接口 + 撤销
+        status, data = post("/api/trash", {"ids": [id_a]})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(len(data.get("trashed") or []), 1)
+        status, data = post("/api/undo", {})
+        self.assertEqual(status, 200, data)
+        self.assertTrue((self.lib / "a.jpg").is_file())
+        # 收藏（新增白名单）：APK 跨源 Bearer 即使不带 X-PhotoSorter 也放行（Bearer 本身防 CSRF），可撤回
+        status, data = post("/api/favorite", {"ids": [id_a]})
+        self.assertEqual(status, 200, data)
+        self.assertTrue(data.get("ok"), data)
+        self.assertEqual(len(data.get("copied") or []), 1, data)
+        self.assertTrue((self.lib / "a.jpg").is_file())
+        self.assertTrue((self.lib / "收藏夹" / "a.jpg").is_file())
+        status, data = post("/api/undo", {})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data.get("undone"), "copy_batch")
+        self.assertFalse((self.lib / "收藏夹" / "a.jpg").exists())
+        self.assertTrue((self.lib / "a.jpg").is_file())
+        # 手机快捷按钮上限校验（>5 → 400）
+        status, data = post("/api/mobile/quick-buttons", {
+            "mobile_quick_buttons": [{"target": "人物", "label": "x"}] * 6})
+        self.assertEqual(status, 400, data)
+        self.assertFalse(data["ok"])
+        # /api/state 返回 mobile_quick_buttons
+        status, _hs, st = self.get_json("/api/state", headers=auth)
+        self.assertEqual(status, 200)
+        self.assertEqual(len(st["mobile_quick_buttons"]), 3)
+
+        # 高危操作：即使带有效 Bearer + APK Origin + X-PhotoSorter 也一律 403，无副作用
+        cfg_before = paths.config_file(self.state.app_home).read_text(encoding="utf-8")
+        high_risk = (
+            ("/api/trash/empty", {"confirm": True}),
+            ("/api/trash/restore", {"ids": ["x"]}),
+            ("/api/trash/cleanup", {"confirm": True}),
+            ("/api/settings", {"retention_days": 1}),
+            ("/api/library", {"path": str(self.tmp)}),
+            ("/api/category/delete", {"slot": "1"}),
+            ("/api/category/rename", {"slot": "1", "name": "改"}),
+            ("/api/category/add", {"name": "私加"}),
+            ("/api/categories", {"categories": []}),
+            ("/api/dir/delete", {"rel": "人物"}),
+            ("/api/dir/classify", {"rels": ["人物"], "target": "人物"}),
+            ("/api/feed", {"paths": [str(self.tmp)]}),
+            ("/api/shortcuts", {}),
+            ("/api/subalbum/add", {"parent": "人物", "name": "子"}),
+            ("/api/slot/remove", {"slot": "1"}),
+            ("/api/refresh", {}),
+            ("/api/p2p/auth", {"client_id": "x", "pin": "135790"}),
+            ("/api/p2p/proxy", {}),
+            ("/api/p2p/start", {"bridge_url": "http://127.0.0.1:9"}),
+            ("/api/p2p/reset-code", {}),
+            ("/api/lan/bridge/register", {}),
+        )
+        for path, payload in high_risk:
+            status, data = post(path, payload, headers=auth_x)
+            self.assertEqual(status, 403, (path, data))
+        self.assertEqual(self.state.counts()["total"], 2)
+        self.assertEqual([c["name"] for c in self.state.categories],
+                         ["人物", "删除", "不分类"])
+        self.assertEqual(self.state.config.retention_days, 14)
+        self.assertEqual(paths.config_file(self.state.app_home).read_text(encoding="utf-8"),
+                         cfg_before)
+        # 伪造 Bearer 的跨源白名单写仍 403，不改文件
+        status, _hs, raw = self.request(
+            "POST", "/api/classify", {"id": id_b, "hotkey": "1"},
+            headers={"Origin": apk, "Authorization": "Bearer bad",
+                     "X-PhotoSorter": "1", "Content-Type": "application/json"})
+        self.assertEqual(status, 403, raw)
+        self.assertTrue((self.lib / "b.jpg").is_file())
+
+    def test_unauthenticated_post_with_small_body_stable_401_json_no_rst(self):
+        """P2 回归：401/403 早拒前有界排空小请求体，连续 10 次带 body 的未鉴权 POST
+        必须稳定收到 401 JSON（不能出现 ConnectionAbortedError WinError 10053 / RST）。"""
+        same_origin = {
+            "X-PhotoSorter": "1",
+            "Origin": "http://127.0.0.1:%d" % self.port,
+            "Content-Type": "application/json",
+        }
+        for i in range(10):
+            payload = {"name": "分类" + ("x" * 240) + str(i), "parent": "", "hotkey": str(i)}
+            try:
+                status, _hs, raw = self.request(
+                    "POST", "/api/categories/add", payload, headers=same_origin)
+            except OSError as exc:                          # 含 WinError 10053 / RemoteDisconnected
+                self.fail("第 %d/10 次未鉴权 POST 出现连接异常（WinError 10053/RST）：%r"
+                          % (i + 1, exc))
+            self.assertEqual(status, 401, raw)
+            data = json.loads(raw.decode("utf-8") or "{}")
+            self.assertFalse(data.get("ok"))
+            self.assertTrue(data.get("auth_required"), data)
+        # 403 早拒（跨站 Origin 无有效 Bearer）同样必须稳定拿到 JSON，不 RST
+        apk = lan_access.APK_ORIGIN
+        cross_origin = {"X-PhotoSorter": "1", "Origin": apk,
+                        "Content-Type": "application/json"}
+        for i in range(10):
+            payload = {"buttons": [{"key": "1", "target": "x" * 256}], "seq": i}
+            try:
+                status, _hs, raw = self.request(
+                    "POST", "/api/mobile/quick-buttons", payload, headers=cross_origin)
+            except OSError as exc:                          # 含 WinError 10053 / RemoteDisconnected
+                self.fail("第 %d/10 次跨站 403 POST 出现连接异常（WinError 10053/RST）：%r"
+                          % (i + 1, exc))
+            self.assertEqual(status, 403, raw)
+            data = json.loads(raw.decode("utf-8") or "{}")
+            self.assertFalse(data.get("ok"))
+        # 早拒不能产生任何副作用
+        self.assertEqual(self.state.categories, [])
+        self.assertEqual(self.state.config.mobile_quick_buttons, [])
 
 
 class DefaultModeCorsDeniedTests(unittest.TestCase, HttpMixin):
@@ -1273,10 +1883,110 @@ class MobileEntryDefaultUrlTests(unittest.TestCase):
         # 默认跳转不得强带 p2p=1；只有勾选「仅外网 P2P」才通过参数设置
         self.assertNotIn("p2p=1", html)
         self.assertNotIn("&p2p", html)
-        self.assertIn("p.set('p2p', '1')", html)
+        self.assertIn("params.set('p2p', '1')", html)
         self.assertIn('<input type="checkbox" id="only-p2p">', html)
         self.assertIn("buildTargetUrl", html)
         self.assertNotIn('id="only-p2p" checked', html)
+
+
+class Item113And114ContractTests(unittest.TestCase):
+    """Item 113（旧版电脑端中文提示/取消收藏）+ Item 114（冷启动/首帧防闪）静态契约。"""
+
+    LEGACY_MSG = "当前连接的电脑端版本较旧（暂不支持分类/收藏），请重新扫码连接新版电脑端或升级电脑端"
+
+    def test_item113_legacy_allowed_writes_and_favorite_contract(self):
+        mobile_src = (ROOT / "web" / "mobile.js").read_text(encoding="utf-8")
+        p2p_src = (ROOT / "web" / "p2p_client.js").read_text(encoding="utf-8")
+        app_src = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
+        self.assertIn(self.LEGACY_MSG, mobile_src)
+        self.assertIn("allowed_writes", mobile_src)
+        self.assertIn("allowedWritesInclude(writes, '/api/classify')", mobile_src)
+        self.assertIn("allowedWritesInclude(writes, '/api/favorite')", mobile_src)
+        self.assertIn("readonly_mode", mobile_src)
+        self.assertIn("跨站请求被拒绝", mobile_src)
+        self.assertIn("mobile-legacy-banner", mobile_src)
+        self.assertIn("已在收藏夹中", mobile_src)
+        self.assertNotIn("/api/unfavorite", mobile_src)
+        self.assertIn("'/api/p2p/status'", p2p_src)
+        self.assertIn("/api/p2p/status", p2p_host.READONLY_PATHS)
+        self.assertIn(self.LEGACY_MSG, app_src)
+        # 旧文案（分类/收藏仅在电脑端开放）已随 10 条写白名单同步更新
+        self.assertNotIn("分类/收藏/清空回收站等写操作仅在电脑端开放", mobile_src)
+        self.assertIn("分类（单张/批量）、收藏（复制到收藏夹）", mobile_src)
+        # mobile_actions / allowed_writes 元数据补全 favorite
+        tmp = Path(tempfile.mkdtemp(prefix="p2p-status-"))
+        try:
+            identity = lan_access.MobileIdentity(tmp).load_or_create()
+            host = p2p_host.P2PHost(
+                10001, "http://127.0.0.1:9", identity=identity,
+                launch_browser=False, ttl=120, heartbeat_interval=9999)
+            payload = host.status_payload()
+            self.assertIn("POST /api/favorite", payload["allowed_writes"])
+            self.assertIn("POST /api/classify", payload["allowed_writes"])
+            self.assertEqual(len(payload["allowed_writes"]),
+                             len(p2p_host.MOBILE_WRITE_PATHS))
+            self.assertIn("favorite", payload["mobile_actions"])
+            self.assertIn("classify_batch", payload["mobile_actions"])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_item114_android_theme_entry_boot_and_prerender_contract(self):
+        themes = (ROOT / "android/app/src/main/res/values/themes.xml").read_text(
+            encoding="utf-8")
+        night = (ROOT / "android/app/src/main/res/values-night/themes.xml").read_text(
+            encoding="utf-8")
+        manifest = (ROOT / "android/app/src/main/AndroidManifest.xml").read_text(
+            encoding="utf-8")
+        main_java = (ROOT / "android/app/src/main/java/com/photosorter/mobile/MainActivity.java").read_text(
+            encoding="utf-8")
+        bridge_java = (ROOT / "android/app/src/main/java/com/photosorter/mobile/DownloadBridge.java").read_text(
+            encoding="utf-8")
+        entry = (ROOT / "android/app/src/main/mobile-entry.html").read_text(encoding="utf-8")
+        index = (ROOT / "web/index.html").read_text(encoding="utf-8")
+        app_src = (ROOT / "web/app.js").read_text(encoding="utf-8")
+        mobile_src = (ROOT / "web/mobile.js").read_text(encoding="utf-8")
+        mobile_css = (ROOT / "web/mobile.css").read_text(encoding="utf-8")
+
+        # Android 主题 + Manifest
+        self.assertIn('name="PhotoSorterTheme"', themes)
+        self.assertIn('parent="android:Theme.Material.NoActionBar"', themes)
+        self.assertIn("#F2F3F5", themes)
+        self.assertIn('name="PhotoSorterTheme"', night)
+        self.assertIn("#0A0A0C", night)
+        self.assertIn('@style/PhotoSorterTheme', manifest)
+        self.assertNotIn("Theme.Material.Light.NoActionBar", manifest)
+        # MainActivity：读原生主题 pref / 系统 night / 状态栏导航栏明暗 / 已配对直载 index
+        for token in ("photo_sorter_prefs", "ps_theme_mode", "UiModeManager",
+                      "setApplicationNightMode", "MODE_NIGHT_AUTO", "MODE_NIGHT_YES",
+                      "MODE_NIGHT_NO", "#0A0A0C", "#F2F3F5", "LIGHT_STATUS_BAR",
+                      "LIGHT_NAVIGATION_BAR", "resolveInitialUrl", "loadUrl(resolveInitialUrl())",
+                      "ps_apk_bridge_url", "ps_apk_code", "ps_p2p_pin:"):
+            self.assertIn(token, main_java, token)
+        self.assertIn("applyThemeMode", bridge_java)
+        self.assertIn('"ps_theme_mode".equals(key)', bridge_java)
+        # mobile-entry.html：深色首帧 + head 同步 autoResume（无 120ms 延迟）
+        self.assertIn('content="light dark"', entry)
+        self.assertIn("#0A0A0C", entry)
+        self.assertIn("ps_theme_mode", entry)
+        self.assertIn("data-autoresume", entry)
+        self.assertIn("location.replace(target)", entry)
+        self.assertNotIn("}, 120);", entry)
+        self.assertNotIn("setTimeout(() => { connectWith(savedBridge, savedCode, savedPin); }, 120)", entry)
+        # index.html：view-empty 默认 hidden + boot 连接中占位
+        self.assertRegex(index, r'<section[^>]*id="view-empty"[^>]*\bhidden\b')
+        self.assertIn('id="view-boot"', index)
+        self.assertIn("连接中", index)
+        # app.js：等 /api/state 返回后才 showCards/showEmpty；主题写原生 pref；轨道激活不重复赋 src
+        self.assertIn("setPref(THEME_KEY, m)", app_src)
+        self.assertIn("showBoot()", app_src)
+        self.assertIn("syncPreviewTrack()", app_src)
+        self.assertIn("syncSortTrack()", app_src)
+        # mobile.js：深色主题、缩略图占位、FLIP 保持相关
+        self.assertIn("findLoadedThumbUrl", mobile_src)
+        self.assertIn("--ps-slide-placeholder", mobile_src)
+        self.assertIn("has-placeholder", mobile_src)
+        self.assertIn(".prerender-slide.is-loaded", mobile_css)
+        self.assertIn(".prerender-slide img.has-placeholder", mobile_css)
 
 
 # --------------------------------------------------------------------------- PIN fragment 规范回归
@@ -1409,7 +2119,9 @@ class P2PWebRTCEndToEndTests(unittest.TestCase):
             self.assertTrue(status["registered"], status)
             self.assertTrue(status["reachable"], status)
             code = status["code"]
-            self.assertRegex(code, r"^[A-Z0-9]{6,16}$")
+            self.assertRegex(code, r"^[23456789ABCDEFGHJKMNPQRSTVWXYZ]{20}$")
+            self.assertRegex(status.get("code_display") or "",
+                             r"^[23456789ABCDEFGHJKMNPQRSTVWXYZ]{5}(?:-[23456789ABCDEFGHJKMNPQRSTVWXYZ]{5}){3}$")
 
             pw = sync_playwright().start()
             try:
@@ -1488,7 +2200,7 @@ class P2PWebRTCEndToEndTests(unittest.TestCase):
             page.fill("#mobile-pin-input", "000000")
             page.click("#mobile-pin-submit")
             page.wait_for_function(
-                "() => (document.getElementById('mobile-pin-error').textContent || '').includes('连接密码')",
+                "() => (document.getElementById('mobile-pin-error').textContent || '').includes('PIN')",
                 timeout=8000)
             wrong = page.evaluate(
                 "async () => { const st = window.P2PClient.getState();"
@@ -1497,7 +2209,7 @@ class P2PWebRTCEndToEndTests(unittest.TestCase):
             self.assertFalse(wrong["authOk"])
             self.assertEqual(wrong["status"], 401)
             err_text = page.inner_text("#mobile-pin-error")
-            self.assertRegex(err_text, r"连接密码|剩余|尝试")
+            self.assertRegex(err_text, r"PIN|剩余|尝试")
             self.assertIn(errors, ([],), "错误 PIN 阶段出现 JS 错误：%s" % errors)
 
             # 3) 正确 PIN 解锁 → 页面重载自动 PIN 鉴权并载入图库
@@ -1511,6 +2223,12 @@ class P2PWebRTCEndToEndTests(unittest.TestCase):
                 "() => window.P2PClient.current && window.P2PClient.current.authOk "
                 "&& window.P2PClient.current.connected",
                 timeout=25000)
+            # Item 116：手机端默认进入「📱 手机相册」页签；切到「☁️ 云端相册」才看到电脑图库
+            page.wait_for_selector("#mobile-main-tabs:not(.hidden)", timeout=10000)
+            self.assertTrue(page.locator("#mobile-phone-panel").is_visible(),
+                            "手机端默认应显示「📱 手机相册」面板")
+            self.assertTrue(page.locator("#mobile-tab-phone").get_attribute("aria-selected") == "true")
+            page.click("#mobile-tab-cloud")
             page.wait_for_selector("#view-cards:not(.hidden)", timeout=15000)
             state_info = page.evaluate(
                 "() => ({root: window.photoSorter.state.root,"
@@ -1521,25 +2239,54 @@ class P2PWebRTCEndToEndTests(unittest.TestCase):
             self.assertEqual(state_info["total"], 6)
             self.assertEqual(state_info["categories"], 1)
 
-            # UI 层进入 P2P 受限浏览（浏览/下载/删除到回收站）+ 顶部状态标
-            badge = page.inner_text("#p2p-readonly-badge")
+            # UI 层进入 P2P 受限浏览（浏览/下载/删除到回收站）+ 顶部状态胶囊/连接 sheet
+            # （Item 105 前端 v2 手机端不再显示常驻 #p2p-readonly-badge，改为顶栏状态胶囊 + 连接 sheet）
+            page.wait_for_selector("#mobile-conn-pill", timeout=10000)
+            self.assertEqual(page.inner_text("#mobile-conn-pill .conn-label"), "直连")
+            badge = page.get_attribute("#mobile-conn-pill", "title") or ""
             self.assertIn("P2P 安全直连", badge)
             self.assertIn("浏览/下载/删除", badge)
             self.assertNotIn("仅查看", badge)
+            page.click("#mobile-conn-pill")
+            page.wait_for_selector("#mobile-conn-sheet .conn-summary b", timeout=8000)
+            sheet_summary = page.inner_text("#mobile-conn-sheet .conn-summary b")
+            self.assertIn("P2P 安全直连", sheet_summary)
+            self.assertIn("浏览/下载/删除", sheet_summary)
+            page.click("#conn-close")
             self.assertTrue(page.evaluate("document.body.classList.contains('ps-readonly')"))
+            self.assertTrue(page.evaluate("window.P2PClient.isMobileWhitelistContext()"))
             for sel in ("#btn-feed", "#btn-add-category", "#btn-settings",
-                        "#btn-delete-selected", "#btn-classify-selected",
-                        ".cat-card[data-kind='add']", ".cat-card[data-kind='trash']"):
-                self.assertFalse(page.locator(sel).first.is_visible(), "受限模式仍显示写入口：" + sel)
+                        "#btn-delete-selected", "#btn-classify-selected"):
+                self.assertFalse(page.locator(sel).first.is_visible(), "桌面型写入口在手机布局仍隐藏：" + sel)
+            # 手机白名单上下文（?mobile=1 / mobile-ui）：不再被只读样式隐藏手机可写入口
+            for sel in (".cat-card[data-kind='add']", ".cat-card[data-kind='trash']"):
+                self.assertTrue(page.locator(sel).first.is_visible(),
+                                "手机白名单上下文应显示相册/回收站入口：" + sel)
+            self.assertTrue(page.locator("#mobile-top-actions #btn-mobile-start").is_visible(),
+                            "手机顶栏「开始分类」不被只读守卫隐藏")
             self.assertFalse(page.locator("#ps-grid-toolbar").is_visible(),
                              "卡片视图不应显示网格选择操作栏")
 
-            # 4) UI 浏览时间线（缩略图 Blob URL）+ 图片/视频预览 + 预览下载
+            # 4) UI 浏览虚拟图库「时间」维度（缩略图 Blob URL）+ 图片/视频预览 + 预览下载
+            # Item 110：主画布不再有独立「时间分类」卡，时间分类并入虚拟图库四维（默认 时间）
             lib_resolved = lib.resolve()
             img_bytes = (lib_resolved / "日落.jpg").read_bytes()
             video_bytes = (lib_resolved / "小视频.webm").read_bytes()
             big_bytes = (lib_resolved / "大图.png").read_bytes()
-            page.click("#card-grid .cat-card[data-kind='timeline']")
+            self.assertEqual(
+                page.locator("#card-grid .cat-card[data-kind='timeline']").count(), 0,
+                "主画布不应再有独立时间分类卡（Item 110）")
+            self.assertEqual(
+                page.locator("#card-grid .cat-card[data-kind='vlibrary']").count(), 1,
+                "主画布应有虚拟图库卡（Item 110）")
+            page.click("#card-grid .cat-card[data-kind='vlibrary']")
+            page.wait_for_selector("#view-vlibrary:not(.hidden)", timeout=10000)
+            self.assertEqual(
+                page.evaluate("window.photoSorter.vlib && window.photoSorter.vlib.facet"),
+                "time", "虚拟图库默认应进入「时间」维度")
+            self.assertEqual(
+                [t.strip() for t in page.locator('#vlib-segments [data-vlib-facet]').all_inner_texts()],
+                ["时间", "来源", "相机", "地点"])
             page.wait_for_selector("#view-timeline:not(.hidden)", timeout=10000)
             page.wait_for_function(
                 "() => window.photoSorter.timeline && "
@@ -1557,18 +2304,25 @@ class P2PWebRTCEndToEndTests(unittest.TestCase):
             image_card.click()
             page.wait_for_selector("#preview-modal:not(.hidden)", timeout=10000)
             page.wait_for_function(
-                "() => { const img = document.getElementById('preview-img');"
+                "() => { const slide = Array.from(document.querySelectorAll("
+                " '#preview-modal .prerender-track .prerender-slide')).find("
+                " (el) => el.style.visibility === 'visible');"
+                " const img = (slide && slide.querySelector('img'))"
+                " || document.getElementById('preview-img');"
                 " return img && !img.classList.contains('hidden') && img.complete"
                 " && img.naturalWidth > 0 && String(img.src).startsWith('blob:'); }",
                 timeout=25000)
-            for sel in ("#preview-classify", "#preview-favorite", "#preview-delete"):
-                self.assertFalse(page.locator(sel).is_visible(), "预览受限模式仍显示写按钮：" + sel)
-            # 底部操作栏恢复为 上一张/下一张/下载/删除，并且在预览头部也有下载按钮
+            # 手机大图底栏：分类/下载/收藏/删除/撤回/关闭（去掉上下张）；
+            # 桌面预览写按钮在手机端由底部拇指栏承载
             page.wait_for_selector("#mobile-action-bar:not(.hidden)", timeout=6000)
             bar_labels = page.locator("#mobile-action-bar button .mab-label").all_inner_texts()
-            self.assertEqual(bar_labels, ["上一张", "下一张", "下载", "删除"])
-            self.assertEqual(page.locator("#mobile-action-bar button[data-action='delete']").is_visible(), True)
-            self.assertEqual(page.locator("#preview-download-mobile").is_visible(), True)
+            self.assertEqual(bar_labels, ["分类", "下载", "收藏", "重命名", "信息", "删除", "撤回", "关闭"])
+            for action in ("classify", "download", "favorite", "rename", "info", "delete", "undo", "close"):
+                self.assertTrue(
+                    page.locator("#mobile-action-bar button[data-action='%s']" % action).is_visible(),
+                    "手机白名单上下文预览底栏应显示：" + action)
+            self.assertEqual(page.locator("#mobile-action-bar button[data-action='prev']").count(), 0)
+            self.assertEqual(page.locator("#mobile-action-bar button[data-action='next']").count(), 0)
             page.click("#mobile-action-bar button[data-action='download']")
             dl_img = wait_download_count(1)
             self.assertEqual(dl_img.suggested_filename, "日落.jpg")
@@ -1591,7 +2345,7 @@ class P2PWebRTCEndToEndTests(unittest.TestCase):
                 " duration: v.duration || 0}; }")
             self.assertEqual(video_ready["src"], "blob:")
             self.assertGreaterEqual(video_ready["ready"], 1)
-            page.click("#preview-download-mobile")
+            page.click("#mobile-action-bar button[data-action='download']")
             dl_video = wait_download_count(2)
             self.assertEqual(dl_video.suggested_filename, "小视频.webm")
             self.assertEqual(hashlib.sha256(download_bytes(dl_video)).hexdigest(),
@@ -1671,14 +2425,45 @@ class P2PWebRTCEndToEndTests(unittest.TestCase):
                   out.cancel = cancelResult;
                   const afterCancel = await inst.request('/api/state');
                   out.afterCancel = {status: afterCancel.status, ok: (await afterCancel.json()).ok};
-                  // 除 POST /api/trash 外的写/删/改/设置 + 非白名单路由全部必须 403 readonly_mode
+                  // 手机整理写白名单：已鉴权 P2P 通道放行 categories/add、classify、
+                  // classify-batch、undo、mobile/quick-buttons，且都真正经 DataChannel 到达服务端
+                  const wpost = async (path, body) => {
+                    const r = await window.fetch(path, {
+                      method: 'POST',
+                      headers: {'Content-Type': 'application/json', 'X-PhotoSorter': '1'},
+                      body: JSON.stringify(body || {}),
+                    });
+                    let d = {};
+                    try { d = await r.json(); } catch (_) {}
+                    return {status: r.status, data: d};
+                  };
+                  const qb = await wpost('/api/mobile/quick-buttons', {buttons: [
+                    {key: '1', target: '人物'}, {key: '2', target: ''},
+                    {key: '3', target: ''}, {key: '4', target: ''}, {key: '5', target: ''}]});
+                  const ac = await wpost('/api/categories/add', {name: '新分类', parent: ''});
+                  const mv = await wpost('/api/classify',
+                    {id: args.ids.img, target: '人物', mode: 'move'});
+                  const ud = await wpost('/api/undo', {});
+                  // setup 已收藏过 日落.jpg（Item 113 起同内容重复收藏幂等不再生成副本），这里换未收藏的大图验证新复制+撤回
+                  const fav = await wpost('/api/favorite', {ids: [args.ids.big]});
+                  const favUndo = await wpost('/api/undo', {});
+                  out.allowed = {
+                    quick: {status: qb.status, ok: !!qb.data.ok,
+                            keys: (qb.data.mobile_quick_buttons || []).map((b) => b.key)},
+                    add: {status: ac.status, ok: !!ac.data.ok,
+                          name: (ac.data.category || {}).name || ''},
+                    undo: {moveStatus: mv.status, undoStatus: ud.status, ok: !!ud.data.ok},
+                    favorite: {status: fav.status, ok: !!fav.data.ok,
+                               copied: (fav.data.copied || []).length,
+                               undoStatus: favUndo.status, undoOk: !!favUndo.data.ok},
+                  };
+                  // 高危写/删/改/设置 + 非白名单路由全部必须 403 readonly_mode
+                  // （手机整理白名单：POST /api/trash、/api/favorite、/api/categories/add、
+                  //  /api/classify、/api/classify/batch|/api/classify-batch、/api/undo、
+                  //  /api/mobile/quick-buttons、backup/check|upload 已放行）
                   const attempts = [
-                    ['POST', '/api/classify', {id: args.ids.img, target: '人物', mode: 'move'}],
-                    ['POST', '/api/favorite', {ids: [args.ids.img]}],
-                    ['POST', '/api/undo', {}],
                     ['POST', '/api/categories', {categories: []}],
                     ['POST', '/api/settings', {retention_days: 7}],
-                    ['POST', '/api/photo/rename', {id: args.ids.img, name: 'x.jpg'}],
                     ['POST', '/api/dir/delete', {rel: '人物'}],
                     ['POST', '/api/library', {path: 'C:/'}],
                     ['POST', '/api/refresh', {}],
@@ -1687,11 +2472,12 @@ class P2PWebRTCEndToEndTests(unittest.TestCase):
                     ['POST', '/api/trash/cleanup', {confirm: true}],
                     ['POST', '/api/move', {ids: [args.ids.img], target: '人物'}],
                     ['POST', '/api/copy', {ids: [args.ids.img], target: '人物'}],
-                    ['POST', '/api/categories/add', {name: 'x', hotkey: '2'}],
                     ['POST', '/api/categories/rename', {slot: '1', name: 'y'}],
                     ['POST', '/api/categories/delete', {slot: '1'}],
                     ['POST', '/api/category/add', {name: 'z'}],
+                    ['POST', '/api/category/delete', {slot: '1'}],
                     ['POST', '/api/feed', {paths: ['C:/x']}],
+                    ['POST', '/api/shortcuts', {}],
                     ['POST', '/api/subalbum/add', {parent: '人物', name: 'x'}],
                     ['DELETE', '/api/file?id=' + encodeURIComponent(args.ids.img), null],
                     ['GET', '/api/trash', null],
@@ -1763,11 +2549,26 @@ class P2PWebRTCEndToEndTests(unittest.TestCase):
             self.assertEqual(api_result["cancel"]["error"], "AbortError", api_result["cancel"])
             self.assertEqual(api_result["afterCancel"]["status"], 200)
             self.assertTrue(api_result["afterCancel"]["ok"])
+            al = api_result["allowed"]
+            self.assertEqual(al["quick"]["status"], 200, al)
+            self.assertTrue(al["quick"]["ok"], al)
+            self.assertEqual(al["quick"]["keys"], ["1", "2", "3", "4", "5"], al)
+            self.assertEqual(al["add"]["status"], 200, al)
+            self.assertEqual(al["add"]["name"], "新分类", al)
+            self.assertEqual(al["undo"]["moveStatus"], 200, al)
+            self.assertEqual(al["undo"]["undoStatus"], 200, al)
+            self.assertTrue(al["undo"]["ok"], al)
+            self.assertTrue((lib / "日落.jpg").is_file(), "P2P classify 后 undo 应恢复原文件")
+            self.assertEqual(al["favorite"]["status"], 200, al)
+            self.assertTrue(al["favorite"]["ok"], al)
+            self.assertEqual(al["favorite"]["copied"], 1, al)
+            self.assertEqual(al["favorite"]["undoStatus"], 200, al)
+            self.assertTrue(al["favorite"]["undoOk"], al)
             # 所有其它写/删/改/设置/非白名单路由 403 readonly_mode
             for item in api_result["readonly"]:
                 self.assertEqual(item["status"], 403, item)
                 self.assertEqual(item["error"], "readonly_mode", item)
-            self.assertEqual(len(api_result["readonly"]), 25)
+            self.assertEqual(len(api_result["readonly"]), 22)
             self.assertGreater(api_result["stats"]["requests"], 20)
             self.assertGreater(api_result["stats"]["chunks"], 20)
             self.assertGreater(api_result["stats"]["bytesReceived"], len(video_bytes))
@@ -1910,17 +2711,18 @@ class P2PWebRTCEndToEndTests(unittest.TestCase):
             self.assertEqual(state.counts()["total"], 3)
             trash_files = [p for p in (trash_dir / "files").iterdir() if p.is_file()]
             self.assertEqual(len(trash_files), 3)
-            # 删除后撤回接口仍被 403 拒绝，撤回栈不因尝试而被改动
+            # 删除后：清空回收站仍被 403 readonly_mode 拒绝，回收站与撤回栈都不受影响
             depth_before = state.undo.depth()
-            undo_denied = page.evaluate(
-                "async () => { const r = await window.fetch('/api/undo',"
+            empty_denied = page.evaluate(
+                "async () => { const r = await window.fetch('/api/trash/empty',"
                 " {method: 'POST', headers: {'Content-Type': 'application/json',"
-                " 'X-PhotoSorter': '1'}, body: '{}'}); let j = {};"
+                " 'X-PhotoSorter': '1'}, body: '{\"confirm\":true}'}); let j = {};"
                 " try { j = await r.json(); } catch (_) {}"
                 " return {status: r.status, error: j.error || ''}; }")
-            self.assertEqual(undo_denied["status"], 403, undo_denied)
-            self.assertEqual(undo_denied["error"], "readonly_mode", undo_denied)
+            self.assertEqual(empty_denied["status"], 403, empty_denied)
+            self.assertEqual(empty_denied["error"], "readonly_mode", empty_denied)
             self.assertEqual(state.undo.depth(), depth_before)
+            self.assertEqual(len([p for p in (trash_dir / "files").iterdir() if p.is_file()]), 3)
             page.click("#preview-close")
             page.wait_for_selector("#preview-modal.hidden", state="attached", timeout=8000)
 
@@ -1934,9 +2736,9 @@ class P2PWebRTCEndToEndTests(unittest.TestCase):
             self.assertEqual(host_status["last_error"], "")
             self.assertEqual(errors, [], "端到端页面出现 JS 错误：%s" % errors)
 
-            # 7) 确认只有「安全删除进回收站」生效，其它写操作均未改动图库/配置
+            # 7) 确认只有已授权手机整理写操作生效，高危写操作均未改动图库/配置
             self.assertEqual(state.counts()["total"], 3)
-            self.assertEqual([c.get("name") for c in state.categories], ["人物"])
+            self.assertEqual([c.get("name") for c in state.categories], ["人物", "新分类"])
             self.assertFalse((lib / "日落.jpg").exists())
             self.assertFalse((lib / "海边.jpg").exists())
             self.assertFalse((lib / "人物" / "人像.jpg").exists())
@@ -2130,12 +2932,20 @@ class ApkInPlaceDirectEndToEndTests(unittest.TestCase):
             page.wait_for_function(
                 "() => window.photoSorter && window.photoSorter.state "
                 "&& window.photoSorter.state.root", timeout=30000)
+            # Item 116：默认进「📱 手机相册」，点「☁️ 云端相册」才显示电脑图库与开始分类
+            page.wait_for_selector("#mobile-main-tabs:not(.hidden)", timeout=10000)
+            self.assertTrue(page.locator("#mobile-phone-panel").is_visible(),
+                            "手机端默认页签应为「📱 手机相册」")
+            page.click("#mobile-tab-cloud")
             page.wait_for_selector("#view-cards:not(.hidden)", timeout=15000)
+            page.wait_for_selector("#mobile-conn-pill", timeout=10000)
             state_info = page.evaluate(
                 "() => ({st: window.P2PClient.getState(),"
                 " root: window.photoSorter.state.root,"
                 " total: window.photoSorter.state.counts.total,"
-                " badge: (document.getElementById('p2p-readonly-badge') || {}).textContent || '',"
+                " pill: (document.getElementById('mobile-conn-pill') || {}).getAttribute"
+                " ? (document.getElementById('mobile-conn-pill').getAttribute('title') || '') : '',"
+                " pillLabel: (document.querySelector('#mobile-conn-pill .conn-label') || {}).textContent || '',"
                 " hash: location.hash, search: location.search})")
             self.assertEqual(state_info["st"]["mode"], "direct")
             self.assertTrue(state_info["st"]["directInPlace"])
@@ -2143,16 +2953,21 @@ class ApkInPlaceDirectEndToEndTests(unittest.TestCase):
             self.assertEqual(state_info["st"]["directUrl"], direct_url)
             self.assertEqual(state_info["root"], str(lib.resolve()))
             self.assertEqual(state_info["total"], 6)
-            self.assertIn("直连", state_info["badge"])
-            self.assertIn("浏览/下载/删除", state_info["badge"])
-            self.assertNotIn("P2P 安全直连", state_info["badge"])
-            self.assertNotIn("仅查看", state_info["badge"])
+            self.assertEqual(state_info["pillLabel"], "直连")
+            self.assertIn("直连", state_info["pill"])
+            self.assertIn("浏览/下载/删除", state_info["pill"])
+            self.assertNotIn("P2P 安全直连", state_info["pill"])
+            self.assertNotIn("仅查看", state_info["pill"])
             self.assertEqual(state_info["hash"], "")
             self.assertNotIn("pin=", state_info["search"])
             self.assertTrue(page.evaluate("document.body.classList.contains('ps-readonly')"))
-            for sel in ("#btn-feed", "#btn-add-category", "#btn-settings",
-                        ".cat-card[data-kind='trash']"):
+            self.assertTrue(page.evaluate("window.P2PClient.isMobileWhitelistContext()"))
+            for sel in ("#btn-feed", "#btn-add-category", "#btn-settings"):
                 self.assertFalse(page.locator(sel).first.is_visible(), sel)
+            self.assertTrue(page.locator(".cat-card[data-kind='trash']").first.is_visible(),
+                            "手机白名单上下文（APK appassets）显示回收站入口")
+            self.assertTrue(page.locator("#mobile-top-actions #btn-mobile-start").is_visible(),
+                            "手机顶栏「开始分类」不被只读守卫隐藏")
 
             # 直连适配器：走 --lan CORS + Bearer 读 /api/state、缩略图、Range 视频与下载
             ids = {"img": by_rel["日落.jpg"]["id"], "video": by_rel["小视频.webm"]["id"],
@@ -2180,13 +2995,61 @@ class ApkInPlaceDirectEndToEndTests(unittest.TestCase):
                   out.videoRange = {status: vRes.status, size: vBuf.byteLength,
                     contentRange: vRes.headers.get('content-range') || '',
                     sha: await sha(vBuf)};
-                  // 非白名单/写操作在直连适配器本地就被 403 readonly_mode 拒绝
+                  // 手机整理白名单（已鉴权 + APK Origin Bearer）：直连适配器必须放行
+                  const quickRes = await window.fetch('/api/mobile/quick-buttons', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({buttons: [
+                      {key: '1', target: '人物'},
+                      {key: '2', target: ''},
+                      {key: '3', target: ''},
+                      {key: '4', target: ''},
+                      {key: '5', target: ''},
+                    ]}),
+                  });
+                  let quickData = {}; try { quickData = await quickRes.json(); } catch (_) {}
+                  out.allowed = {quick: {status: quickRes.status, ok: !!quickData.ok,
+                    buttons: quickData.mobile_quick_buttons || []}};
+                  const addRes = await window.fetch('/api/categories/add', {
+                    method: 'POST', headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({name: '新分类', parent: ''}),
+                  });
+                  let addData = {}; try { addData = await addRes.json(); } catch (_) {}
+                  out.allowed.add = {status: addRes.status, ok: !!addData.ok,
+                    name: (addData.category || {}).name || ''};
+                  const moveRes = await window.fetch('/api/classify', {
+                    method: 'POST', headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({id: args.ids.img, target: '人物', mode: 'move'}),
+                  });
+                  let moveData = {}; try { moveData = await moveRes.json(); } catch (_) {}
+                  const undoRes = await window.fetch('/api/undo', {
+                    method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
+                  let undoData = {}; try { undoData = await undoRes.json(); } catch (_) {}
+                  out.allowed.moveUndo = {moveStatus: moveRes.status, moveOk: !!moveData.ok,
+                    undoStatus: undoRes.status, undoOk: !!undoData.ok};
+                  // setup 已收藏过 日落.jpg（Item 113 起重复收藏幂等），这里用未收藏的视频验证新复制+撤回
+                  const favRes = await window.fetch('/api/favorite', {
+                    method: 'POST', headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({ids: [args.ids.video]}),
+                  });
+                  let favData = {}; try { favData = await favRes.json(); } catch (_) {}
+                  const favUndoRes = await window.fetch('/api/undo', {
+                    method: 'POST', headers: {'Content-Type': 'application/json'},
+                    body: '{}',
+                  });
+                  let favUndoData = {}; try { favUndoData = await favUndoRes.json(); } catch (_) {}
+                  out.allowed.favorite = {status: favRes.status, ok: !!favData.ok,
+                    copied: (favData.copied || []).length,
+                    undoStatus: favUndoRes.status, undoOk: !!favUndoData.ok};
+                  // 非白名单/高危写操作在直连适配器本地就被 403 readonly_mode 拒绝
                   const attempts = [
                     ['GET', '/api/trash', null],
                     ['GET', '/api/lan/info', null],
-                    ['POST', '/api/classify', {id: args.ids.img, target: '人物'}],
                     ['POST', '/api/trash/empty', {confirm: true}],
+                    ['POST', '/api/trash/restore', {ids: [args.ids.img]}],
                     ['POST', '/api/settings', {retention_days: 7}],
+                    ['POST', '/api/categories', {categories: []}],
+                    ['POST', '/api/category/delete', {slot: '1'}],
                     ['DELETE', '/api/file?id=' + encodeURIComponent(args.ids.img), null],
                   ];
                   out.denied = [];
@@ -2216,6 +3079,25 @@ class ApkInPlaceDirectEndToEndTests(unittest.TestCase):
             for item in api_result["denied"]:
                 self.assertEqual(item["status"], 403, item)
                 self.assertEqual(item["error"], "readonly_mode", item)
+            allowed = api_result["allowed"]
+            self.assertEqual(allowed["quick"]["status"], 200, allowed)
+            self.assertTrue(allowed["quick"]["ok"], allowed)
+            self.assertEqual(len(allowed["quick"]["buttons"]), 5, allowed)
+            self.assertEqual(allowed["quick"]["buttons"][0]["key"], "1", allowed)
+            self.assertEqual(allowed["quick"]["buttons"][0]["target"], "人物", allowed)
+            self.assertEqual(allowed["quick"]["buttons"][2]["target"], "", allowed)
+            self.assertEqual(allowed["add"]["status"], 200, allowed)
+            self.assertEqual(allowed["add"]["name"], "新分类", allowed)
+            self.assertEqual(allowed["moveUndo"]["moveStatus"], 200, allowed)
+            self.assertTrue(allowed["moveUndo"]["moveOk"], allowed)
+            self.assertEqual(allowed["moveUndo"]["undoStatus"], 200, allowed)
+            self.assertTrue(allowed["moveUndo"]["undoOk"], allowed)
+            self.assertTrue((lib / "日落.jpg").is_file(), "classify 后 undo 应恢复原文件")
+            self.assertEqual(allowed["favorite"]["status"], 200, allowed)
+            self.assertTrue(allowed["favorite"]["ok"], allowed)
+            self.assertEqual(allowed["favorite"]["copied"], 1, allowed)
+            self.assertEqual(allowed["favorite"]["undoStatus"], 200, allowed)
+            self.assertTrue(allowed["favorite"]["undoOk"], allowed)
 
             # 浏览器下载走直连适配器 → 字节一致
             page.evaluate(
@@ -2500,7 +3382,7 @@ class MobileClientJsBehaviourTests(unittest.TestCase):
             info = page.evaluate("""() => {
               const P = window.P2PClient;
               const ranked = P.rankCandidates([
-                {url: 'http://172.16.0.6:8795/', virtual: true},
+                {url: 'http://172.16.0.7:8795/', virtual: true},
                 {url: 'http://[2408:8207::1]:8795/'},
                 {url: 'http://192.168.1.10:8795/'},
               ]).map((x) => x.url);
@@ -2531,7 +3413,7 @@ class MobileClientJsBehaviourTests(unittest.TestCase):
             ctx.close()
             self.assertEqual(info["ranked"], [
                 "http://192.168.1.10:8795/", "http://[2408:8207::1]:8795/",
-                "http://172.16.0.6:8795/"])
+                "http://172.16.0.7:8795/"])
             self.assertEqual(info["lan"], "局域网直连")
             self.assertEqual(info["ipv6"], "IPv6 直连")
             self.assertEqual(info["p2p"], "P2P 直连")
@@ -2545,7 +3427,7 @@ class MobileClientJsBehaviourTests(unittest.TestCase):
             ctx2 = browser.new_context()
             ctx2.add_init_script("""
               try {
-                localStorage.setItem('ps_apk_bridge_url', 'http://203.0.113.10:8799');
+                localStorage.setItem('ps_apk_bridge_url', 'https://your-bridge.example.com:8799');
                 localStorage.setItem('ps_apk_code', '474493');
                 localStorage.setItem('ps_p2p_pin:474493', '135790');
               } catch (_) {}
@@ -2560,7 +3442,7 @@ class MobileClientJsBehaviourTests(unittest.TestCase):
             ctx3 = browser.new_context()
             ctx3.add_init_script("""
               try {
-                localStorage.setItem('ps_apk_bridge_url', 'http://203.0.113.10:8799');
+                localStorage.setItem('ps_apk_bridge_url', 'https://your-bridge.example.com:8799');
                 localStorage.setItem('ps_apk_code', '474493');
                 localStorage.setItem('ps_p2p_pin:474493', '135790');
               } catch (_) {}
@@ -2575,7 +3457,7 @@ class MobileClientJsBehaviourTests(unittest.TestCase):
               storedPin: localStorage.getItem('ps_p2p_pin:474493') || '',
               bridge: (document.getElementById('bridge-url') || {}).value || '',
               code: (document.getElementById('pair-code') || {}).value || '',
-              pin: (document.getElementById('login-password') || {}).value || '',
+              pin: (document.getElementById('pin-code') || {}).value || '',
             })""")
             ctx3.close()
         finally:
@@ -2601,16 +3483,192 @@ class MobileClientJsBehaviourTests(unittest.TestCase):
         self.assertEqual(q.get("mobile"), ["1"])
         self.assertEqual(q.get("readonly"), ["1"])
         self.assertEqual(q.get("code"), ["474493"])
-        self.assertEqual(q.get("bridge"), ["http://203.0.113.10:8799"])
+        self.assertEqual(q.get("bridge"), ["https://your-bridge.example.com:8799"])
         self.assertNotIn("p2p", q)                                 # 不再写死 p2p=1
         self.assertIn("/entry.html", invalid["url"])
         self.assertIn("配对码失效", invalid["status"])
-        # 404 配对码失效不再清空已填内容，搭桥地址/配对码/连接密码三项输入框全部保留
+        # Item 90 Part 2：404 配对码失效不再清空已填内容，搭桥地址/配对码/PIN 三项输入框全部保留
         self.assertEqual(invalid["storedCode"], "474493")
         self.assertEqual(invalid["storedPin"], "135790")
-        self.assertEqual(invalid["bridge"], "http://203.0.113.10:8799")
+        self.assertEqual(invalid["bridge"], "https://your-bridge.example.com:8799")
         self.assertEqual(invalid["code"], "474493")
         self.assertEqual(invalid["pin"], "135790")
+
+    def test_item113_114_legacy_banner_boot_placeholder_and_dark_entry(self):
+        try:
+            from playwright.sync_api import sync_playwright
+        except Exception as exc:                                # noqa: BLE001
+            raise unittest.SkipTest("缺少 Playwright：%s" % exc)
+        if not p2p_host.find_edge():
+            raise unittest.SkipTest("找不到 msedge.exe")
+        pw = None
+        browser = None
+        httpd = None
+        httpd2 = None
+        tmp = None
+        try:
+            httpd, port = self._start_static(ROOT)
+            base = "http://127.0.0.1:%d" % port
+            tmp = Path(tempfile.mkdtemp(prefix="photo-entry-113-"))
+            (tmp / "entry.html").write_text(
+                (ROOT / "android/app/src/main/mobile-entry.html").read_text(encoding="utf-8"),
+                encoding="utf-8")
+            (tmp / "index.html").write_text(
+                "<!doctype html><meta charset='utf-8'><body>stub index</body>", encoding="utf-8")
+            httpd2, port2 = self._start_static(tmp)
+            base2 = "http://127.0.0.1:%d" % port2
+            pw = sync_playwright().start()
+            browser = pw.chromium.launch(channel="msedge", headless=True)
+
+            # 1) 手机桥接上下文 + /api/state 失败：保持 #view-boot「● 连接中」，不闪 onboarding
+            ctx = browser.new_context(viewport={"width": 390, "height": 844}, has_touch=True)
+            page = ctx.new_page()
+            page.goto(base + "/web/index.html?mobile=1&readonly=1",
+                      wait_until="load", timeout=15000)
+            page.wait_for_timeout(450)
+            boot = page.evaluate("""() => ({
+              bootHidden: document.getElementById('view-boot').classList.contains('hidden'),
+              bootText: (document.getElementById('view-boot').innerText || '').trim(),
+              emptyHiddenAttr: document.getElementById('view-empty').hasAttribute('hidden'),
+              emptyHiddenClass: document.getElementById('view-empty').classList.contains('hidden'),
+              view: window.photoSorter ? window.photoSorter.view : '',
+              indexSourceHidden: document.documentElement.innerHTML.indexOf('id="view-empty" hidden') >= 0,
+            })""")
+            self.assertFalse(boot["bootHidden"], "桥接未就绪时应显示 boot 占位：%s" % boot)
+            self.assertIn("●", boot["bootText"])
+            self.assertIn("连接中", boot["bootText"])
+            self.assertTrue(boot["emptyHiddenAttr"])
+            self.assertTrue(boot["emptyHiddenClass"])
+            self.assertEqual(boot["view"], "boot")
+
+            # 2) 旧版电脑端 allowed_writes 缺 /api/classify、/api/favorite：中文横幅+toast
+            page.evaluate("""() => {
+              const P = window.P2PClient;
+              P.connectionInfo = () => ({ state: 'direct', kind: 'lan', mode: 'ok', text: '局域网直连' });
+              P.current = {
+                mode: 'direct', directUrl: 'http://192.168.1.10:8795/',
+                bridgeUrl: 'https://your-bridge.example.com:8799',
+                rawRequest: async (path) => {
+                  if (path === '/api/p2p/status') {
+                    return new Response(JSON.stringify({ ok: true, enabled: true,
+                      allowed_writes: ['POST /api/trash'],
+                      mobile_actions: ['browse', 'download', 'delete_to_trash'] }),
+                      { status: 200, headers: { 'Content-Type': 'application/json' } });
+                  }
+                  return new Response('{}', { status: 404 });
+                },
+              };
+            }""")
+            legacy_res = page.evaluate(
+                "async () => await window.PSMobile.checkHostCapabilities({ force: true })")
+            self.assertTrue(legacy_res["legacy"], legacy_res)
+            self.assertEqual(legacy_res["allowed_writes"], ["POST /api/trash"])
+            banner = page.evaluate("""() => ({
+              hidden: document.getElementById('mobile-legacy-banner').classList.contains('hidden'),
+              text: (document.getElementById('mobile-legacy-banner').innerText || '').trim(),
+              toast: ((document.querySelector('#toast-wrap .toast') || {}).textContent || ''),
+              legacy: window.PSMobile.isLegacyHost(),
+            })""")
+            self.assertFalse(banner["hidden"])
+            self.assertIn(Item113And114ContractTests.LEGACY_MSG, banner["text"])
+            self.assertEqual(banner["toast"], Item113And114ContractTests.LEGACY_MSG)
+            self.assertTrue(banner["legacy"])
+
+            # 2b) readonly_mode / Origin 403 映射为可读中文，其它错误原样
+            mapped = page.evaluate("""() => ({
+              ro: window.PSMobile.mapMobileApiErrorText('readonly_mode', 403, ''),
+              origin: window.PSMobile.mapMobileApiErrorText(
+                '跨站请求被拒绝（Origin=https://appassets.androidplatform.net）', 403, ''),
+              plain: window.PSMobile.mapMobileApiErrorText('没有这个文件', 404, ''),
+            })""")
+            self.assertEqual(mapped["ro"], Item113And114ContractTests.LEGACY_MSG)
+            self.assertEqual(mapped["origin"], Item113And114ContractTests.LEGACY_MSG)
+            self.assertEqual(mapped["plain"], "没有这个文件")
+
+            # 2c) 连回新版电脑端（allowed_writes 含 classify/favorite）→ 横幅收起
+            page.evaluate("""() => {
+              window.P2PClient.current.rawRequest = async () => new Response(
+                JSON.stringify({ ok: true, enabled: true,
+                  allowed_writes: ['POST /api/trash', 'POST /api/favorite',
+                    'POST /api/classify', 'POST /api/classify-batch'],
+                  mobile_actions: ['browse', 'favorite', 'classify'] }),
+                { status: 200, headers: { 'Content-Type': 'application/json' } });
+            }""")
+            fresh = page.evaluate(
+                "async () => await window.PSMobile.checkHostCapabilities({ force: true })")
+            self.assertFalse(fresh["legacy"], fresh)
+            self.assertFalse(page.evaluate("window.PSMobile.isLegacyHost()"))
+            self.assertTrue(page.evaluate(
+                "document.getElementById('mobile-legacy-banner').classList.contains('hidden')"))
+            ctx.close()
+
+            # 3) mobile-entry.html：深色首帧（#0A0A0C）+ manual=1 不自动跳转
+            ctx2 = browser.new_context(viewport={"width": 390, "height": 844})
+            ctx2.add_init_script("""
+              try {
+                localStorage.setItem('ps_theme_mode', 'dark');
+                localStorage.setItem('ps_apk_bridge_url', 'https://your-bridge.example.com:8799');
+                localStorage.setItem('ps_apk_code', '474493');
+                localStorage.setItem('ps_p2p_pin:474493', '135790');
+              } catch (_) {}
+            """)
+            ep = ctx2.new_page()
+            ep.goto(base2 + "/entry.html?manual=1", wait_until="load", timeout=15000)
+            ep.wait_for_timeout(150)
+            entry_info = ep.evaluate("""() => ({
+              url: location.href,
+              theme: document.documentElement.getAttribute('data-theme'),
+              htmlBg: getComputedStyle(document.documentElement).backgroundColor,
+              bodyBg: getComputedStyle(document.body).backgroundColor,
+              status: (document.getElementById('entry-status') || {}).textContent || '',
+            })""")
+            self.assertTrue(entry_info["url"].endswith("/entry.html?manual=1"), entry_info)
+            self.assertEqual(entry_info["theme"], "dark")
+            self.assertEqual(entry_info["htmlBg"], "rgb(10, 10, 12)")
+            self.assertEqual(entry_info["bodyBg"], "rgb(10, 10, 12)")
+            self.assertIn("核对", entry_info["status"])
+            ctx2.close()
+
+            # 4) 无 manual / 非 pair_code 且有 PIN：head 同步 replace 到 index（无 p2p 参数）
+            ctx3 = browser.new_context(viewport={"width": 390, "height": 844})
+            ctx3.add_init_script("""
+              try {
+                localStorage.setItem('ps_apk_bridge_url', 'https://your-bridge.example.com:8799');
+                localStorage.setItem('ps_apk_code', '474493');
+                localStorage.setItem('ps_p2p_pin:474493', '135790');
+              } catch (_) {}
+            """)
+            ep3 = ctx3.new_page()
+            ep3.goto(base2 + "/entry.html", wait_until="load", timeout=15000)
+            ep3.wait_for_url("**/index.html?**", timeout=5000)
+            tgt = urllib.parse.urlsplit(ep3.url)
+            tq = urllib.parse.parse_qs(tgt.query)
+            ctx3.close()
+            self.assertEqual(tgt.path, "/index.html")
+            self.assertEqual(tq.get("mobile"), ["1"])
+            self.assertEqual(tq.get("readonly"), ["1"])
+            self.assertEqual(tq.get("bridge"), ["https://your-bridge.example.com:8799"])
+            self.assertEqual(tq.get("code"), ["474493"])
+            self.assertNotIn("p2p", tq)
+        finally:
+            for h in (httpd, httpd2):
+                if h is not None:
+                    try:
+                        h.shutdown(); h.server_close()
+                    except Exception:
+                        pass
+            if browser is not None:
+                try:
+                    browser.close()
+                except Exception:
+                    pass
+            if pw is not None:
+                try:
+                    pw.stop()
+                except Exception:
+                    pass
+            if tmp is not None:
+                shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@
 """照片筛选器 · 纯「只搭桥不中转」地址交换信令服务原型（第一阶段）
 
 
-定位：用户拍板「我不中转只搭桥」。
+定位：只搭桥不中转——仅做地址交换与信令，不转发任何照片/视频。
   - 电脑端 POST /bridge/register 登记房间配对码、直连 candidates（局域网 IPv4 /
     全局 IPv6 / 端口）与管理 secret；纯内存保存，TTL 默认 15 分钟自动过期清理。
   - 手机端 GET /bridge/resolve?code=XXXX 用配对码换候选地址；查无此码统一 404。
@@ -50,14 +50,17 @@ MAX_CANDIDATES = 16
 RESOLVE_MISS_LIMIT = 40
 RESOLVE_MISS_WINDOW = 60.0
 # 国内网络可达的 STUN（NAT 映射/打洞探测用；Google/Cloudflare 在蜂窝上经常超时）：
-# 学 Peergine/梵想：先靠 STUN 发现公网反射地址 + NAT 映射，再做 UDP 打洞直连。
+# 学 Peergine/公开方案：先靠 STUN 发现公网反射地址 + NAT 映射，再做 UDP 打洞直连。
 DEFAULT_STUN_URLS = (
     "stun:stun.miwifi.com:3478",
     "stun:stun.chat.bilibili.com:3478",
     "stun:stun.hitv.com:3478",
 )
 
-CODE_RE = re.compile(r"^[A-Z0-9]{4,16}$")
+# Item 112：配对码升级为 20 位高熵长密钥（兼容旧 4~12 位测试/历史码），放宽到 4~32 位；
+# 输入允许带分块连字符/空白（展示格式 ABCDE-FGHIJ-...），落库/转发前统一去分隔符转大写。
+CODE_RE = re.compile(r"^[A-Z0-9]{4,32}$")
+_CODE_SEP_RE = re.compile(r"[\s\-_]+")
 PEER_RE = re.compile(r"^[\w.*@-]{1,32}$", re.UNICODE)
 CLIENT_ID_RE = re.compile(r"^[\w.-]{1,64}$", re.UNICODE)
 WEB_DIR = Path(__file__).resolve().parent / "web"
@@ -89,8 +92,6 @@ STATIC_FILES = {
     "/mobile.css": ("mobile.css", "text/css; charset=utf-8"),
     "/mobile.js": ("mobile.js", "application/javascript; charset=utf-8"),
     "/p2p_client.js": ("p2p_client.js", "application/javascript; charset=utf-8"),
-    "/public_signal.js": ("public_signal.js", "application/javascript; charset=utf-8"),
-    "/qr.js": ("qr.js", "application/javascript; charset=utf-8"),
     "/app": ("index.html", "text/html; charset=utf-8"),
     "/app/": ("index.html", "text/html; charset=utf-8"),
     "/app.js": ("app.js", "application/javascript; charset=utf-8"),
@@ -113,13 +114,13 @@ button{margin-top:14px;width:100%;padding:11px;border:0;border-radius:10px;backg
 <div class="card"><h1>手机连接照片筛选器</h1>
 <p class="muted">只搭桥不中转：桥接服务器只交换配对码与 WebRTC 信令，照片/视频始终点对点直传，不经过服务器。</p></div>
 <div class="card"><label for="connect-bridge">桥接服务地址</label>
-<input id="connect-bridge" type="url" placeholder="http://203.0.113.10:8799">
+<input id="connect-bridge" type="url" placeholder="https://ntfy.sh/photosorter-v1">
 <label for="connect-code">配对码</label>
-<input id="connect-code" type="text" maxlength="16" placeholder="电脑端「手机连接」显示的 6-16 位配对码">
+<input id="connect-code" type="text" maxlength="32" placeholder="电脑端「手机连接」显示的长配对码（可带分块连字符）">
 <button id="connect-submit" type="button">WebRTC P2P 只读连接</button>
 <p id="connect-status" class="muted"></p></div>
 <div class="card"><p class="muted">当前桥接服务仅部署了单文件信令程序（未部署网页资源）。<br>
-请在电脑端用 <code>--lan</code> / 局域网直连，或使用手机 App（走本地打包资源 + 自建信标服务换地址后 WebRTC 只读连回电脑）。</p></div>
+请在电脑端用 <code>--lan</code> / 局域网直连，或使用手机 App（走本地打包资源 + 公共免费信标 / 自建信标换地址后 WebRTC 只读连回电脑）。</p></div>
 </body></html>
 """
 
@@ -131,13 +132,14 @@ class BridgeError(Exception):
 
 
 def normalize_code(raw) -> str:
-    return str(raw or "").strip().upper()
+    """去空白/分块连字符/下划线并转大写（ABCDE-FGHIJ-… 与 abcdefghij… 视为同一个码）。"""
+    return _CODE_SEP_RE.sub("", str(raw or "").strip().upper())
 
 
 def validate_code(raw) -> str:
     code = normalize_code(raw)
     if not CODE_RE.fullmatch(code):
-        raise BridgeError("配对码格式非法（4-16 位字母或数字）", 400)
+        raise BridgeError("配对码格式非法（4-32 位字母或数字，可带分块连字符）", 400)
     return code
 
 

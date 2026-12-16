@@ -1,102 +1,258 @@
 <!doctype html>
+<!--
+ 只负责收集搭桥地址/配对码/PIN 并跳转到本地打包的 index.html（P2P 只读+下载+回收站模式）。
+ Item 114：<head> 首帧前同步应用浅/深主题（#F2F3F5 / #0A0A0C）并同步决定自动重连直接 replace，
+ 不再等 120ms、不再先画浅色表单再跳转。
+-->
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="color-scheme" content="light">
-<title>照片筛选器 · 手机连接</title>
+<meta name="color-scheme" content="light dark">
+<title>照片筛选器 · 手机直连</title>
+<script>
+(function () {
+  'use strict';
+  var KEY_BRIDGE = 'ps_apk_bridge_url';
+  var KEY_CODE = 'ps_apk_code';
+  var THEME_KEY = 'ps_theme_mode';
+
+  function nativeBridge() {
+    try {
+      if (window.PhotoSorterAndroid && typeof window.PhotoSorterAndroid.getPref === 'function') {
+        return window.PhotoSorterAndroid;
+      }
+    } catch (e) {}
+    return null;
+  }
+
+  function getStored(key) {
+    try {
+      var native = nativeBridge();
+      if (native) {
+        var v = native.getPref(key);
+        if (v) return String(v);
+      }
+    } catch (e) {}
+    try { return localStorage.getItem(key) || ''; } catch (e) { return ''; }
+  }
+
+  function setStored(key, value) {
+    try {
+      var native = nativeBridge();
+      if (native && typeof native.setPref === 'function') native.setPref(key, value);
+    } catch (e) {}
+    try { localStorage.setItem(key, value); } catch (e) {}
+  }
+
+  function normalizeBridge(raw) {
+    var text = String(raw || '').trim().replace(/\/+$/, '');
+    if (!text) return '';
+    if (!/^https?:\/\//i.test(text)) text = 'http://' + text;
+    try {
+      var u = new URL(text);
+      if (!u.hostname) return '';
+      if (!/^https?:$/.test(u.protocol)) return '';
+      return u.toString().replace(/\/+$/, '');
+    } catch (e) {
+      return '';
+    }
+  }
+
+  function normalizePairCode(raw) {
+    return String(raw == null ? '' : raw).trim().toUpperCase().replace(/[\s\-_]+/g, '');
+  }
+
+  function buildTargetUrl(bridge, code, forceP2P) {
+    var params = new URLSearchParams();
+    params.set('mobile', '1');
+    params.set('readonly', '1');
+    params.set('bridge', bridge);
+    params.set('code', code);
+    // 默认不强制 P2P：index 页会先探测局域网/IPv6 原地直连，全部不可达才自动走 WebRTC P2P/TURN
+    if (forceP2P) params.set('p2p', '1');
+    return 'index.html?' + params.toString();
+  }
+
+  window.__psEntryBuildUrl = buildTargetUrl;
+  window.__psEntryGetStored = getStored;
+  window.__psEntrySetStored = setStored;
+  window.__psEntryNormalizeBridge = normalizeBridge;
+  window.__psEntryNormalizePairCode = normalizePairCode;
+
+  // 1) 首帧前应用三态主题（localStorage ps_theme_mode → 原生 pref → 系统 prefers-color-scheme）
+  var de = document.documentElement;
+  var themeMode = '';
+  try { themeMode = localStorage.getItem(THEME_KEY) || ''; } catch (e) {}
+  if (themeMode !== 'light' && themeMode !== 'dark' && themeMode !== 'auto') {
+    try {
+      var nb = nativeBridge();
+      var nativeTheme = nb ? String(nb.getPref(THEME_KEY) || '') : '';
+      if (nativeTheme === 'light' || nativeTheme === 'dark' || nativeTheme === 'auto') {
+        themeMode = nativeTheme;
+      }
+    } catch (e) {}
+  }
+  var dark = false;
+  if (themeMode === 'dark') dark = true;
+  else if (themeMode === 'light') dark = false;
+  else {
+    try { dark = !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches); } catch (e) {}
+  }
+  try { de.setAttribute('data-theme', dark ? 'dark' : 'light'); } catch (e) {}
+
+  // 2) autoResume 决策搬到 <head> 同步执行：已记住 bridge+配对码+6 位 PIN 且非 manual/pair_code
+  //    时立刻 location.replace 到 index，不再渲染表单、不再 120ms setTimeout。
+  var params = new URLSearchParams(location.search);
+  var reason = String(params.get('reason') || '');
+  var manual = params.get('manual') === '1' || params.get('manual') === 'true';
+  if (reason !== 'pair_code' && !manual) {
+    var autoconnectOff = false;
+    try {
+      autoconnectOff = sessionStorage.getItem('ps_apk_autoconnect_off') === '1';
+      if (autoconnectOff) sessionStorage.removeItem('ps_apk_autoconnect_off');
+    } catch (e) {}
+    if (!autoconnectOff) {
+      var savedBridge = normalizeBridge(params.get('bridge') || getStored(KEY_BRIDGE) || '');
+      var savedCode = String(getStored(KEY_CODE) || '').trim().toUpperCase();
+      var savedPin = savedCode ? String(getStored('ps_p2p_pin:' + savedCode) || '') : '';
+      if (savedBridge && savedCode && /^\d{6}$/.test(savedPin)) {
+        try { de.setAttribute('data-autoresume', '1'); } catch (e) {}
+        try { setTimeout(function () { de.removeAttribute('data-autoresume'); }, 1500); } catch (e) {}
+        var target = buildTargetUrl(savedBridge, savedCode, false);
+        try { window.location.replace(target); } catch (e) { location.href = target; }
+      }
+    }
+  }
+})();
+</script>
 <style>
   :root {
-    --bg1: #eef3fb; --bg2: #e6f0ff; --ink: #10203a; --muted: #5f7189; --line: rgba(148, 163, 184, .35);
-    --glass: rgba(255, 255, 255, .72); --primary: #2563eb; --primary2: #1d4ed8; --danger: #dc2626;
-    --ok: #16a34a; --warn: #d97706;
+    color-scheme: light dark;
+    --ink: #0f172a; --muted: #5b6779; --label: #3b475a; --blue: #2563eb; --blue-2: #3b82f6;
+    --page-bg: #F2F3F5;
+    --page-gradient:
+      radial-gradient(100vw 70vh at 8% -10%, rgba(255,255,255,.98), rgba(255,255,255,0) 60%),
+      radial-gradient(85vw 62vh at 104% -6%, rgba(195,211,236,.92), rgba(195,211,236,0) 62%),
+      radial-gradient(95vw 70vh at 50% 112%, rgba(255,255,255,.96), rgba(255,255,255,0) 64%),
+      linear-gradient(150deg, #f4f7fb 0%, #dde6f2 48%, #eef3f9 100%);
+    --glass: linear-gradient(150deg, rgba(255,255,255,.78) 0%, rgba(240,246,255,.56) 52%, rgba(222,234,252,.48) 100%);
+    --border: rgba(255,255,255,.88);
+    --highlight: inset 0 1px 0 rgba(255,255,255,.95), inset 0 -1px 0 rgba(148,163,184,.16);
+    --input-bg: linear-gradient(160deg, rgba(255,255,255,.84), rgba(236,243,255,.58));
+    --input-border: rgba(255,255,255,.88);
+    --input-placeholder: #8b97a9;
+    --switch-ink: #475569; --switch-note: #7b8798;
+    --chip-ink: #334155;
+    --chip-bg: linear-gradient(150deg, rgba(255,255,255,.74), rgba(232,240,252,.5));
+    --chip-border: rgba(255,255,255,.82);
+    --code-bg: rgba(148,163,184,.2);
+    --blur: blur(30px) saturate(185%);
+    --shadow: 0 24px 58px rgba(31,41,55,.16), 0 2px 8px rgba(31,41,55,.06);
     --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
   }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --ink: #f5f5f7; --muted: #a1a1aa; --label: #c7c9d1; --blue: #60a5fa; --blue-2: #3b82f6;
+    --page-bg: #0A0A0C;
+    --page-gradient:
+      radial-gradient(100vw 70vh at 8% -10%, rgba(40,42,54,.75), rgba(10,10,12,0) 60%),
+      radial-gradient(85vw 62vh at 104% -6%, rgba(30,36,58,.65), rgba(10,10,12,0) 62%),
+      linear-gradient(150deg, #0A0A0C 0%, #111116 52%, #0A0A0C 100%);
+    --glass: linear-gradient(150deg, rgba(30,30,36,.86) 0%, rgba(20,20,25,.72) 52%, rgba(16,16,20,.64) 100%);
+    --border: rgba(255,255,255,.1);
+    --highlight: inset 0 1px 0 rgba(255,255,255,.07), inset 0 -1px 0 rgba(0,0,0,.45);
+    --input-bg: linear-gradient(160deg, rgba(38,38,44,.95), rgba(24,24,28,.86));
+    --input-border: rgba(255,255,255,.12);
+    --input-placeholder: #6b7280;
+    --switch-ink: #c7c9d1; --switch-note: #8b8f9a;
+    --chip-ink: #d4d4d8;
+    --chip-bg: linear-gradient(150deg, rgba(255,255,255,.08), rgba(255,255,255,.03));
+    --chip-border: rgba(255,255,255,.12);
+    --code-bg: rgba(255,255,255,.1);
+    --shadow: 0 24px 58px rgba(0,0,0,.55), 0 2px 8px rgba(0,0,0,.35);
+  }
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-  html, body { margin: 0; padding: 0; }
+  html { background-color: var(--page-bg); }
+  html, body { min-height: 100%; margin: 0; }
+  html[data-autoresume="1"] body { visibility: hidden; }
   body {
-    font-family: var(--sans); color: var(--ink); min-height: 100vh;
-    background:
-      radial-gradient(1200px 600px at 15% -10%, #dbeafe 0%, transparent 60%),
-      radial-gradient(900px 500px at 100% 0%, #e0f2fe 0%, transparent 55%),
-      linear-gradient(160deg, var(--bg1), var(--bg2));
-    padding: max(18px, env(safe-area-inset-top)) 16px calc(28px + env(safe-area-inset-bottom));
+    min-height: 100dvh; padding: max(14px, env(safe-area-inset-top)) 14px max(22px, env(safe-area-inset-bottom));
+    color: var(--ink); font-family: var(--sans); -webkit-font-smoothing: antialiased;
+    background-color: var(--page-bg);
+    background-image: var(--page-gradient);
+    display: flex; flex-direction: column; align-items: center;
   }
-  .wrap { max-width: 620px; margin: 0 auto; }
-  .hero { text-align: center; padding: 8px 6px 14px; }
+  .wrap { width: min(560px, 100%); margin: 0 auto; }
+  .hero { text-align: center; padding: 18px 6px 16px; }
   .logo {
-    width: 64px; height: 64px; border-radius: 20px; margin: 0 auto 10px;
-    background: linear-gradient(145deg, #3b82f6, #1d4ed8); display: flex; align-items: center; justify-content: center;
-    box-shadow: 0 14px 30px rgba(37, 99, 235, .32);
+    width: 64px; height: 64px; margin: 0 auto 12px; border-radius: 20px; display: grid; place-items: center;
+    background: linear-gradient(140deg, #5b95ff, #2563eb);
+    border: 1px solid rgba(255,255,255,.55);
+    box-shadow: 0 16px 34px rgba(37,99,235,.32), inset 0 1px 0 rgba(255,255,255,.6);
   }
-  .logo svg { width: 34px; height: 34px; fill: #fff; }
-  h1 { font-size: 21px; margin: 6px 0 8px; letter-spacing: .3px; }
-  .hero p { margin: 0; font-size: 12.5px; line-height: 1.6; color: var(--muted); }
+  .logo svg { width: 36px; height: 36px; fill: #fff; }
+  .hero h1 { margin: 0 0 6px; font-size: 23px; letter-spacing: .3px; }
+  .hero p { margin: 0; color: var(--muted); font-size: 12.5px; line-height: 1.65; }
   .glass-card {
-    background: var(--glass); border: 1px solid rgba(255, 255, 255, .75);
-    border-radius: 22px; padding: 16px 16px 18px; margin-bottom: 14px;
-    box-shadow: 0 18px 40px rgba(15, 23, 42, .10), inset 0 1px 0 rgba(255, 255, 255, .85);
-    backdrop-filter: blur(18px) saturate(150%);
+    background: var(--glass); border: 1px solid var(--border); border-radius: 28px;
+    box-shadow: var(--shadow), var(--highlight);
+    -webkit-backdrop-filter: var(--blur); backdrop-filter: var(--blur);
+    padding: 18px 16px 16px; margin-bottom: 14px;
   }
-  .glass-card h2 { font-size: 16px; margin: 0 0 6px; }
-  .sub { font-size: 12px; color: var(--muted); line-height: 1.55; margin: 0 0 12px; }
-  label { display: block; font-size: 12px; font-weight: 700; color: #334155; margin: 10px 0 5px; }
-  input[type="text"], input[type="url"], input[type="password"] {
-    width: 100%; height: 44px; border-radius: 13px; border: 1px solid var(--line);
-    background: rgba(255, 255, 255, .82); padding: 0 12px; font-size: 15px; color: var(--ink);
-    outline: none; font-family: var(--sans);
+  .glass-card h2 { margin: 0 0 4px; font-size: 15px; letter-spacing: .2px; }
+  .glass-card .sub { margin: 0 0 12px; color: var(--muted); font-size: 11.5px; line-height: 1.55; }
+  label { display: block; margin: 11px 4px 5px; font-size: 12px; font-weight: 800; color: var(--label); letter-spacing: .2px; }
+  input {
+    width: 100%; min-height: 50px; padding: 0 14px; border-radius: 17px;
+    border: 1px solid var(--input-border); outline: none;
+    background: var(--input-bg);
+    box-shadow: inset 0 2px 7px rgba(31,41,55,.06), 0 1px 0 rgba(255,255,255,.35);
+    color: var(--ink); font-size: 16px; font-family: var(--sans);
   }
-  input:focus { border-color: #60a5fa; box-shadow: 0 0 0 3px rgba(59, 130, 246, .16); }
-  .code-input { letter-spacing: 2px; font-weight: 800; text-transform: uppercase; }
-  .mode-row { display: flex; gap: 8px; }
-  .mode-btn {
-    flex: 1; height: 40px; border-radius: 12px; border: 1px solid var(--line);
-    background: rgba(255, 255, 255, .72); font-size: 13px; font-weight: 700; color: #334155;
+  input::placeholder { color: var(--input-placeholder); }
+  input:focus {
+    border-color: rgba(59,130,246,.82);
+    box-shadow: 0 0 0 4px rgba(59,130,246,.15), inset 0 2px 7px rgba(31,41,55,.05);
   }
-  .mode-btn.is-active { background: linear-gradient(145deg, #3b82f6, #1d4ed8); color: #fff; border-color: transparent; box-shadow: 0 6px 16px rgba(37, 99, 235, .28); }
-  .hidden { display: none !important; }
+  .pin-row { display: grid; grid-template-columns: 1fr; gap: 0; }
+  .pin-input { letter-spacing: 10px; font-weight: 800; text-align: center; font-size: 24px; }
   .btn-connect {
-    width: 100%; height: 50px; margin-top: 14px; border: 0; border-radius: 16px; color: #fff;
-    font-size: 16px; font-weight: 800; letter-spacing: .5px;
-    background: linear-gradient(145deg, #3b82f6, #1d4ed8); box-shadow: 0 12px 26px rgba(37, 99, 235, .32);
+    width: 100%; min-height: 54px; margin-top: 16px; border-radius: 19px; cursor: pointer;
+    border: 1px solid rgba(255,255,255,.42); color: #fff; font-size: 16px; font-weight: 800; letter-spacing: .4px;
+    background: linear-gradient(140deg, #4b8dff, #1d4ed8);
+    box-shadow: 0 16px 32px rgba(37,99,235,.32), inset 0 1px 0 rgba(255,255,255,.4);
+    transition: transform .12s ease, filter .16s ease;
   }
-  .btn-connect:disabled { opacity: .6; }
-  .btn-ghost {
-    height: 40px; padding: 0 14px; border-radius: 12px; border: 1px solid var(--line);
-    background: rgba(255, 255, 255, .72); font-size: 13px; font-weight: 700; color: #334155;
+  .btn-connect:active { transform: translateY(1px); filter: brightness(1.04); }
+  .btn-connect:disabled { opacity: .55; }
+  .btn-scan {
+    width: 100%; min-height: 48px; margin-top: 10px; border-radius: 17px; cursor: pointer;
+    border: 1px solid var(--input-border); color: var(--ink); font-size: 14px; font-weight: 800;
+    background: var(--input-bg); font-family: var(--sans);
   }
-  .btn-scan { width: 100%; margin-top: 10px; height: 44px; border-radius: 14px; border: 1px dashed #93c5fd; background: rgba(239, 246, 255, .8); color: #1d4ed8; font-weight: 800; font-size: 14px; }
-  .switch-row { display: flex; align-items: flex-start; gap: 8px; font-weight: 500; font-size: 12.5px; color: #475569; margin: 10px 0 0; }
-  .switch-row input { width: 18px; height: 18px; margin: 1px 0 0; accent-color: var(--primary); }
-  .switch-note { color: var(--muted); font-weight: 400; }
-  .status { font-size: 12.5px; margin: 10px 0 0; min-height: 18px; color: var(--muted); line-height: 1.5; }
-  .status.error { color: var(--danger); }
-  .profiles-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-  .profiles-head h2 { margin: 0; }
-  .global-auto { display: flex; align-items: center; gap: 6px; font-weight: 600; font-size: 12.5px; color: #334155; margin: 0; }
-  .profile-list { margin-top: 10px; display: flex; flex-direction: column; gap: 10px; }
-  .profile-item {
-    border: 1px solid rgba(148, 163, 184, .28); border-radius: 16px; padding: 10px 12px;
-    background: rgba(255, 255, 255, .64);
+  .btn-scan:active { transform: translateY(1px); }
+  .switch-row {
+    display: flex; align-items: center; gap: 8px; margin: 12px 4px 0;
+    font-size: 12px; color: var(--switch-ink); line-height: 1.45; cursor: pointer; user-select: none;
   }
-  .profile-item.is-active { border-color: #60a5fa; box-shadow: 0 0 0 2px rgba(59, 130, 246, .14); }
-  .profile-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-  .profile-name { font-weight: 800; font-size: 14px; }
-  .badge { font-size: 10.5px; font-weight: 700; padding: 2px 7px; border-radius: 999px; background: #e0f2fe; color: #0369a1; }
-  .badge.custom { background: #fef3c7; color: #92400e; }
-  .profile-meta { font-size: 11.5px; color: var(--muted); margin-top: 3px; word-break: break-all; }
-  .profile-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
-  .profile-actions button {
-    height: 30px; padding: 0 10px; border-radius: 9px; border: 1px solid var(--line);
-    background: rgba(255, 255, 255, .85); font-size: 12px; font-weight: 700; color: #334155;
+  .switch-row input {
+    width: 18px; height: 18px; min-height: 0; margin: 0; padding: 0; flex: none;
+    accent-color: #2563eb;
   }
-  .profile-actions button.primary { background: #2563eb; color: #fff; border-color: transparent; }
-  .profile-actions button.danger { color: var(--danger); }
-  .empty-tip { font-size: 12.5px; color: var(--muted); padding: 8px 2px 2px; }
+  .switch-row .switch-note { color: var(--switch-note); font-size: 11px; }
+  .status { min-height: 20px; margin: 10px 2px 0; color: var(--blue); font-size: 12px; font-weight: 700; line-height: 1.55; }
+  .status.error { color: #f87171; }
+  :root[data-theme="light"] .status.error { color: #b91c1c; }
   .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
-  .chip { font-size: 11px; padding: 3px 9px; border-radius: 999px; background: rgba(255, 255, 255, .7); border: 1px solid rgba(148, 163, 184, .25); color: #475569; }
-  .hint { font-size: 11.5px; color: var(--muted); text-align: center; line-height: 1.7; padding: 2px 8px; }
-  .hint code { background: rgba(255, 255, 255, .7); padding: 1px 5px; border-radius: 5px; }
+  .chip {
+    padding: 5px 9px; border-radius: 999px; font-size: 10.5px; font-weight: 800; color: var(--chip-ink);
+    background: var(--chip-bg);
+    border: 1px solid var(--chip-border);
+    box-shadow: 0 5px 12px rgba(31,41,55,.07), inset 0 1px 0 rgba(255,255,255,.35);
+  }
+  .hint { margin: 4px 4px 0; color: var(--muted); font-size: 11.5px; line-height: 1.65; text-align: center; }
+  .hint code { background: var(--code-bg); padding: 1px 5px; border-radius: 5px; font-size: 11px; }
 </style>
 </head>
 <body>
@@ -105,75 +261,43 @@
     <div class="logo" aria-hidden="true">
       <svg viewBox="0 0 24 24"><path d="M4 5.5A1.5 1.5 0 0 1 5.5 4h13A1.5 1.5 0 0 1 20 5.5v13A1.5 1.5 0 0 1 18.5 20h-13A1.5 1.5 0 0 1 4 18.5v-13Zm2 9.1 3.4-3.6 2.7 2.8 2.2-2.4L18 16H6v-1.4Z"/></svg>
     </div>
-    <h1>照片筛选器 · 手机连接</h1>
-    <p>默认使用<b>公共免费信令</b>（无需任何账号/服务器；配对码派生密钥做端到端加密，只换地址不中转照片）。也可改填自建信标服务器地址。<br>连上后自动走 局域网/IPv6 直连 → 原生加密 UDP 直连 → WebRTC P2P 兜底。</p>
+    <h1>照片筛选器 · 手机直连</h1>
+    <p>默认优先同 Wi-Fi 局域网 / IPv6 原地直连；不通时自动走原生加密 UDP 直连（AES-256-GCM 端到端加密），再不行回落 WebRTC P2P（STUN 优先，对称 NAT 用 TURN 兜底）。<br>只搭桥不中转：照片/视频不经过搭桥服务器；支持浏览、下载原图/视频、分类/收藏与安全移入回收站。</p>
   </header>
 
   <section class="glass-card" id="entry-card">
     <h2>连接电脑图库</h2>
-    <p class="sub">在电脑端「手机连接」里查看配对码和连接密码（或直接扫电脑上的二维码）。首次连接成功后本机会记住该电脑；可保存多台电脑随时切换。</p>
-
-    <label>信标服务器</label>
-    <div class="mode-row">
-      <button id="mode-public" class="mode-btn is-active" type="button">公共免费信令（默认）</button>
-      <button id="mode-custom" class="mode-btn" type="button">自定义信标服务器</button>
+    <p class="sub">在电脑端「手机连接」里查看 20 位高熵长配对码（可带分块连字符），再输入 6 位 PIN。首次连接成功后本机会记住搭桥地址、配对码和 PIN，下次打开自动连接；配对码失效时会提示重新输入。</p>
+    <label for="bridge-url">信标 / 桥接服务地址（默认公共免费信标，可自定义）</label>
+    <input id="bridge-url" type="url" inputmode="url" autocomplete="off" spellcheck="false"
+           placeholder="https://ntfy.sh/photosorter-v1">
+    <label for="pair-code">配对码（长密钥 · 可带分块连字符）</label>
+    <input id="pair-code" type="text" inputmode="text" maxlength="32" autocomplete="off" spellcheck="false"
+           placeholder="电脑端「手机连接」显示的 20 位配对码（如 ABCDE-FGHIJ-KLMNO-PQRST）">
+    <label for="pin-code">6 位 PIN</label>
+    <div class="pin-row">
+      <input id="pin-code" class="pin-input" type="password" inputmode="numeric" pattern="[0-9]*"
+             maxlength="6" autocomplete="one-time-code" placeholder="••••••">
     </div>
-    <div id="custom-url-row" class="hidden">
-      <label for="bridge-url">自建信标地址（bridge_server.py）</label>
-      <input id="bridge-url" type="url" inputmode="url" autocomplete="off" spellcheck="false"
-             placeholder="http://your-server:8799">
-    </div>
-
-    <button id="btn-scan" class="btn-scan" type="button">📷 扫码连接 / 重新扫码</button>
-
-    <label for="profile-name">名称（可选，方便区分多台电脑）</label>
-    <input id="profile-name" type="text" maxlength="24" autocomplete="off" placeholder="如：家里电脑 / 办公室">
-
-    <label for="pair-code">配对码（电脑端「手机连接」里显示）</label>
-    <input id="pair-code" class="code-input" type="text" maxlength="16" autocomplete="off" spellcheck="false"
-           placeholder="6-16 位字母/数字（区分大小写前的统一大写）">
-
-    <label for="login-password">连接密码（字母/数字/符号均可）</label>
-    <input id="login-password" type="password" maxlength="64" autocomplete="off" spellcheck="false"
-           placeholder="电脑端设置的自定义密码 / 默认 6 位数字">
-
-    <label class="switch-row" for="remember-password">
-      <input type="checkbox" id="remember-password" checked>
-      <span>记住这台电脑的密码<span class="switch-note"> · 取消勾选则每次重新输入</span></span>
-    </label>
-    <label class="switch-row" for="profile-auto-login">
-      <input type="checkbox" id="profile-auto-login" checked>
-      <span>这台电脑自动登录<span class="switch-note"> · 打开 App 自动连上它</span></span>
-    </label>
     <label class="switch-row" for="only-p2p">
       <input type="checkbox" id="only-p2p">
       <span>仅外网 P2P（跳过局域网探测）<span class="switch-note"> · 默认不勾选，先尝试同网/IPv6 直连</span></span>
     </label>
-
+    <button id="btn-scan-qr" class="btn-scan" type="button">📷 扫码连接电脑</button>
     <button id="btn-connect" class="btn-connect" type="button">连接电脑图库</button>
     <p id="entry-status" class="status" aria-live="polite"></p>
     <div class="chips">
-      <span class="chip">🔒 信令端到端加密</span>
+      <span class="chip">🔒 P2P 端到端数据</span>
       <span class="chip">⚡ 原生加密 UDP 直连</span>
       <span class="chip">⬇️ 下载原图/视频</span>
-      <span class="chip">🚫 不可改分类/设置</span>
+      <span class="chip">✂️ 分类 / 收藏</span>
+      <span class="chip">🗑️ 删除进回收站</span>
     </div>
-  </section>
-
-  <section class="glass-card" id="profiles-card">
-    <div class="profiles-head">
-      <h2>我的电脑</h2>
-      <label class="global-auto" for="global-auto-login">
-        <input type="checkbox" id="global-auto-login" checked> 打开 App 自动登录
-      </label>
-    </div>
-    <p class="sub" style="margin-bottom:4px">可保存多台电脑：点「切换」直接连，点「重命名 / 改密码 / 重新扫码 / 删除」管理。</p>
-    <div id="profile-list" class="profile-list"></div>
   </section>
 
   <p class="hint">
-    公共免费信令只做端到端加密的地址/信令交换（不经过任何第三方保存照片/视频）；自建服务器可运行仓库里的 <code>bridge_server.py</code>。<br>
-    下载的原图/视频保存在手机 <code>Download/PhotoSorter</code>。
+    默认公共免费信标：<code>https://ntfy.sh/photosorter-v1</code>（零配置可用，仅交换地址与信令，不中转照片/视频；也可改填自建桥接地址）。<br>
+    手机端不会上传照片/视频到信标服务器；下载的原图/视频保存在手机 <code>Download/PhotoSorter</code>。
   </p>
 </div>
 
@@ -182,520 +306,207 @@
   'use strict';
   const KEY_BRIDGE = 'ps_apk_bridge_url';
   const KEY_CODE = 'ps_apk_code';
-  const KEY_PROFILES = 'ps_apk_profiles_v1';
-  const KEY_ACTIVE = 'ps_apk_active_profile';
-  const KEY_GLOBAL_AUTO = 'ps_apk_auto_login';
-  const PIN_PREFIX = 'ps_p2p_pin:';
+  const getStored = window.__psEntryGetStored;
+  const setStored = window.__psEntrySetStored;
+  const normalizeBridge = window.__psEntryNormalizeBridge;
+  const normalizePairCode = window.__psEntryNormalizePairCode;
+  const buildTargetUrl = window.__psEntryBuildUrl;
 
-  function nativeBridge() {
-    try {
-      if (window.PhotoSorterAndroid && typeof window.PhotoSorterAndroid.getPref === 'function') {
-        return window.PhotoSorterAndroid;
-      }
-    } catch (_) {}
-    return null;
-  }
-  function getStored(key) {
-    try {
-      const native = nativeBridge();
-      if (native) { const v = native.getPref(key); if (v) return String(v); }
-    } catch (_) {}
-    try { return localStorage.getItem(key) || ''; } catch (_) { return ''; }
-  }
-  function setStored(key, value) {
-    const text = value == null ? '' : String(value);
-    try {
-      const native = nativeBridge();
-      if (native && typeof native.setPref === 'function') native.setPref(key, text);
-    } catch (_) {}
-    try { localStorage.setItem(key, text); } catch (_) {}
-  }
-  function removeStored(key) {
-    try {
-      const native = nativeBridge();
-      if (native && typeof native.setPref === 'function') native.setPref(key, '');
-    } catch (_) {}
-    try { localStorage.removeItem(key); } catch (_) {}
-  }
-
-  function normalizeBridge(raw) {
-    let text = String(raw || '').trim().replace(/\/+$/, '');
-    if (!text) return '';
-    if (!/^https?:\/\//i.test(text)) text = 'http://' + text;
-    try {
-      const u = new URL(text);
-      if (!u.hostname) return '';
-      if (!/^https?:$/.test(u.protocol)) return '';
-      return u.toString().replace(/\/+$/, '');
-    } catch (_) { return ''; }
-  }
-  const CODE_RE = /^[A-Z0-9]{6,16}$/;
-  const PASS_RE = /^[\x21-\x7e]{4,64}$/;
-  const MODES = { PUBLIC: 'public', CUSTOM: 'custom' };
-
-  // ------------------------------------------------------------------ 多电脑档案本地存储
-  let profiles = [];
-  let activeId = '';
-  function loadProfiles() {
-    let list = [];
-    try {
-      const raw = getStored(KEY_PROFILES);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) list = parsed;
-      }
-    } catch (_) { list = []; }
-    if (!list.length) {
-      // 迁移旧版单机记忆（ps_apk_bridge_url / ps_apk_code / ps_p2p_pin:<code>）
-      const oldBridge = String(getStored(KEY_BRIDGE) || '').trim();
-      const oldCode = String(getStored(KEY_CODE) || '').trim().toUpperCase();
-      const oldPin = oldCode ? String(getStored(PIN_PREFIX + oldCode) || '') : '';
-      if (oldCode && CODE_RE.test(oldCode)) {
-        const isPublic = !oldBridge || oldBridge === 'public';
-        list = [{
-          id: 'p' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
-          name: '我的电脑', mode: isPublic ? MODES.PUBLIC : MODES.CUSTOM,
-          bridge: isPublic ? '' : normalizeBridge(oldBridge), code: oldCode,
-          password: oldPin && PASS_RE.test(oldPin) ? oldPin : '',
-          remember: !!(oldPin && PASS_RE.test(oldPin)), autoLogin: true,
-          lastUsedAt: Date.now(),
-        }];
-      }
-    }
-    profiles = list.map((p) => Object.assign({
-      remember: true, autoLogin: false, password: '', bridge: '',
-    }, p)).filter((p) => p && p.id && p.code);
-    activeId = String(getStored(KEY_ACTIVE) || '') || (profiles[0] ? profiles[0].id : '');
-    if (!profiles.some((p) => p.id === activeId)) activeId = profiles[0] ? profiles[0].id : '';
-  }
-  function saveProfiles() {
-    setStored(KEY_PROFILES, JSON.stringify(profiles));
-    setStored(KEY_ACTIVE, activeId || '');
-  }
-  function activeProfile() { return profiles.find((p) => p.id === activeId) || null; }
-  function upsertProfile(fields) {
-    let p = profiles.find((x) => x.code === fields.code && x.mode === fields.mode
-      && (x.bridge || '') === (fields.bridge || ''));
-    if (!p) {
-      p = { id: 'p' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), name: fields.name || '我的电脑', code: fields.code, mode: fields.mode, bridge: fields.bridge || '', password: '', remember: true, autoLogin: false, lastUsedAt: 0 };
-      profiles.unshift(p);
-    }
-    if (fields.name) p.name = fields.name;
-    if (fields.password !== undefined) {
-      p.remember = !!fields.remember;
-      p.password = p.remember ? fields.password : '';
-    }
-    if (fields.autoLogin !== undefined) p.autoLogin = !!fields.autoLogin;
-    p.mode = fields.mode;
-    p.bridge = fields.mode === MODES.CUSTOM ? (fields.bridge || '') : '';
-    p.lastUsedAt = Date.now();
-    activeId = p.id;
-    saveProfiles();
-    return p;
-  }
-  function removePersistentPassword(code) {
-    removeStored(PIN_PREFIX + code);
-  }
-  function setRememberFlag(code, remember) {
-    try { sessionStorage.setItem('ps_p2p_remember:' + String(code || '').toUpperCase(), remember ? '1' : '0'); } catch (_) {}
-  }
-  function rememberPasswordFor(profile) {
-    // 勾选「记住密码」才写本地/原生持久存储；取消勾选必须清掉旧持久残留，仅本次会话临时保存
-    const code = profile.code;
-    const pin = profile.password || '';
-    setRememberFlag(code, profile.remember !== false);
-    if (profile.remember && pin) {
-      setStored(PIN_PREFIX + code, pin);
-      try { sessionStorage.setItem(PIN_PREFIX + code, pin); } catch (_) {}
-    } else {
-      removePersistentPassword(code);
-    }
-  }
-  function removePasswordFor(code) {
-    removeStored(PIN_PREFIX + code);
-    try { sessionStorage.removeItem(PIN_PREFIX + code); } catch (_) {}
-    try { sessionStorage.removeItem('ps_p2p_remember:' + String(code || '').toUpperCase()); } catch (_) {}
-  }
-
-  // ------------------------------------------------------------------ DOM
   const bridgeInput = document.getElementById('bridge-url');
-  const customRow = document.getElementById('custom-url-row');
-  const modePublicBtn = document.getElementById('mode-public');
-  const modeCustomBtn = document.getElementById('mode-custom');
-  const nameInput = document.getElementById('profile-name');
   const codeInput = document.getElementById('pair-code');
-  const passInput = document.getElementById('login-password');
-  const rememberInput = document.getElementById('remember-password');
-  const profileAutoInput = document.getElementById('profile-auto-login');
-  const globalAutoInput = document.getElementById('global-auto-login');
+  const pinInput = document.getElementById('pin-code');
   const onlyP2pInput = document.getElementById('only-p2p');
   const submitBtn = document.getElementById('btn-connect');
-  const scanBtn = document.getElementById('btn-scan');
   const statusEl = document.getElementById('entry-status');
-  const listEl = document.getElementById('profile-list');
   const params = new URLSearchParams(location.search);
   const reason = String(params.get('reason') || '');
+  const manual = params.get('manual') === '1' || params.get('manual') === 'true';
 
-  let mode = MODES.PUBLIC;
-
-  function setMode(next, bridgeValue) {
-    mode = next === MODES.CUSTOM ? MODES.CUSTOM : MODES.PUBLIC;
-    modePublicBtn.classList.toggle('is-active', mode === MODES.PUBLIC);
-    modeCustomBtn.classList.toggle('is-active', mode === MODES.CUSTOM);
-    customRow.classList.toggle('hidden', mode !== MODES.CUSTOM);
-    if (bridgeValue !== undefined && mode === MODES.CUSTOM) bridgeInput.value = bridgeValue || '';
-    if (mode === MODES.PUBLIC) bridgeInput.value = '';
-  }
   function setStatus(text, isError) {
     statusEl.textContent = text || '';
     statusEl.classList.toggle('error', !!isError);
   }
-  function fillForm(profile) {
-    if (!profile) {
-      setMode(MODES.PUBLIC);
-      nameInput.value = ''; codeInput.value = ''; passInput.value = '';
-      rememberInput.checked = true; profileAutoInput.checked = true;
-      return;
-    }
-    setMode(profile.mode, profile.bridge);
-    nameInput.value = profile.name || '';
-    codeInput.value = profile.code || '';
-    passInput.value = profile.remember ? (profile.password || '') : '';
-    rememberInput.checked = profile.remember !== false;
-    profileAutoInput.checked = !!profile.autoLogin;
-  }
 
-  function buildTargetUrl(bridge, code, forceP2P) {
-    const p = new URLSearchParams();
-    p.set('mobile', '1');
-    p.set('readonly', '1');
-    p.set('bridge', bridge);
-    p.set('code', code);
-    if (forceP2P) p.set('p2p', '1');
-    return 'index.html?' + p.toString();
-  }
-  window.__psEntryBuildUrl = buildTargetUrl;
+  const DEFAULT_BEACON = 'https://ntfy.sh/photosorter-v1';
+  bridgeInput.value = params.get('bridge') || getStored(KEY_BRIDGE) || DEFAULT_BEACON;
+  codeInput.value = String(params.get('code') || getStored(KEY_CODE) || '').trim().toUpperCase();
+  // 已记住的 PIN 也回填到输入框（本机私有存储），配对码失效/重连时三个输入框都保留原值一键重连
+  (function prefillPin() {
+    const c = normalizePairCode(codeInput.value);
+    const saved = c ? String(getStored('ps_p2p_pin:' + c) || '') : '';
+    if (/^\d{6}$/.test(saved)) pinInput.value = saved;
+  })();
 
-  // ------------------------------------------------------------------ 连接
-  function connectWith(bridgeRaw, codeRaw, pinRaw, opts) {
-    const o = opts || {};
-    const useMode = o.mode || mode;
-    const bridge = useMode === MODES.CUSTOM ? normalizeBridge(bridgeRaw) : 'public';
-    const code = String(codeRaw || '').trim().toUpperCase();
-    const password = String(pinRaw == null ? '' : pinRaw).trim();
-    if (useMode === MODES.CUSTOM && !bridge) {
-      setStatus('请填写正确的自定义信标地址（http:// 或 https://）', true);
-      if (mode !== MODES.CUSTOM) setMode(MODES.CUSTOM);
-      bridgeInput.focus();
-      return false;
-    }
-    if (!CODE_RE.test(code)) { setStatus('请输入 6-16 位字母/数字配对码', true); codeInput.focus(); return false; }
-    if (!PASS_RE.test(password)) { setStatus('请输入连接密码（4-64 位字母/数字/符号，不含空格）', true); passInput.focus(); return false; }
-    const name = String(o.name !== undefined ? o.name : nameInput.value || '').trim();
-    const remember = o.remember !== undefined ? !!o.remember : rememberInput.checked;
-    const autoLogin = o.autoLogin !== undefined ? !!o.autoLogin : profileAutoInput.checked;
-    const profile = upsertProfile({
-      name, mode: useMode, bridge: useMode === MODES.CUSTOM ? bridge : '',
-      code, password, remember, autoLogin,
-    });
-    rememberPasswordFor(profile);
-    // 兼容旧键，供 index/p2p_client 自动读取
-    setStored(KEY_BRIDGE, useMode === MODES.CUSTOM ? bridge : 'public');
-    setStored(KEY_CODE, code);
+  function connectWith(bridgeRaw, codeRaw, pinRaw) {
+    const bridge = normalizeBridge(bridgeRaw);
+    const code = normalizePairCode(codeRaw);
+    const pin = String(pinRaw || '').replace(/\D/g, '').slice(0, 6);
+    if (!bridge) { setStatus('请填写正确的搭桥服务地址（http:// 或 https://）', true); bridgeInput.focus(); return false; }
+    if (!/^[A-Z0-9]{4,32}$/.test(code)) { setStatus('请输入 4-32 位字母或数字配对码（20 位长配对码可带分块连字符）', true); codeInput.focus(); return false; }
+    if (pin.length !== 6) { setStatus('请输入 6 位数字 PIN', true); pinInput.focus(); return false; }
     submitBtn.disabled = true;
-    setStatus('正在连接电脑（' + (useMode === MODES.PUBLIC ? '公共免费信令' : '自定义信标') + ' → 局域网/IPv6 → 原生加密 UDP → WebRTC）…');
+    setStatus('正在连接电脑（局域网/IPv6 直连 → 原生加密 UDP 直连 → WebRTC/TURN 兜底）…');
+    setStored(KEY_BRIDGE, bridge);
+    setStored(KEY_CODE, code);
     try { sessionStorage.removeItem('ps_apk_autoconnect_off'); } catch (_) {}
-    try {
-      sessionStorage.setItem(PIN_PREFIX + code, password);
-      sessionStorage.setItem('ps_p2p_remember:' + code, remember ? '1' : '0');
-    } catch (_) {}
+    try { sessionStorage.setItem('ps_p2p_pin:' + code, pin); } catch (_) {}
+    try { setStored('ps_p2p_pin:' + code, pin); } catch (_) {}
     const forceP2P = !!(onlyP2pInput && onlyP2pInput.checked);
     window.location.href = buildTargetUrl(bridge, code, forceP2P);
     return true;
   }
-  function connectFromForm() {
-    connectWith(bridgeInput.value, codeInput.value, passInput.value, {
-      mode, name: nameInput.value, remember: rememberInput.checked, autoLogin: profileAutoInput.checked,
-    });
+
+  function connect() {
+    connectWith(bridgeInput.value, codeInput.value, pinInput.value);
   }
 
-  // ------------------------------------------------------------------ 档案列表渲染
-  function renderProfiles() {
-    listEl.innerHTML = '';
-    if (!profiles.length) {
-      const tip = document.createElement('div');
-      tip.className = 'empty-tip';
-      tip.textContent = '还没有保存的电脑：输入配对码+密码，或点「扫码连接」添加第一台。';
-      listEl.appendChild(tip);
-      return;
-    }
-    profiles.slice().sort((a, b) => (b.lastUsedAt || 0) - (a.lastUsedAt || 0)).forEach((p) => {
-      const item = document.createElement('div');
-      item.className = 'profile-item' + (p.id === activeId ? ' is-active' : '');
-      item.dataset.id = p.id;
-      const title = document.createElement('div');
-      title.className = 'profile-title';
-      const name = document.createElement('span');
-      name.className = 'profile-name';
-      name.textContent = p.name || '我的电脑';
-      title.appendChild(name);
-      const badge = document.createElement('span');
-      badge.className = 'badge' + (p.mode === MODES.CUSTOM ? ' custom' : '');
-      badge.textContent = p.mode === MODES.CUSTOM ? '自定义信标' : '公共免费信令';
-      title.appendChild(badge);
-      item.appendChild(title);
-      const meta = document.createElement('div');
-      meta.className = 'profile-meta';
-      meta.textContent = '配对码 ' + p.code + (p.mode === MODES.CUSTOM ? (' · ' + (p.bridge || '')) : '') + (p.remember && p.password ? ' · 已记住密码' : ' · 未记住密码');
-      item.appendChild(meta);
-      const actions = document.createElement('div');
-      actions.className = 'profile-actions';
-      const addBtn = (label, cls, fn) => {
-        const b = document.createElement('button');
-        b.type = 'button'; b.textContent = label;
-        if (cls) b.className = cls;
-        b.addEventListener('click', fn);
-        actions.appendChild(b);
-        return b;
-      };
-      addBtn('切换', 'primary', () => switchToProfile(p));
-      addBtn('重命名', '', () => renameProfile(p));
-      addBtn('改密码', '', () => changeProfilePassword(p));
-      addBtn('重新扫码', '', () => startScan({ targetProfileId: p.id }));
-      addBtn('删除', 'danger', () => deleteProfile(p));
-      item.appendChild(actions);
-      const autoLabel = document.createElement('label');
-      autoLabel.className = 'switch-row';
-      autoLabel.style.marginTop = '6px';
-      const autoCb = document.createElement('input');
-      autoCb.type = 'checkbox';
-      autoCb.checked = !!p.autoLogin;
-      autoCb.addEventListener('change', () => { p.autoLogin = autoCb.checked; p.lastUsedAt = p.lastUsedAt || Date.now(); saveProfiles(); });
-      const autoSpan = document.createElement('span');
-      autoSpan.textContent = '这台电脑自动登录';
-      autoSpan.style.fontSize = '11.5px';
-      autoLabel.appendChild(autoCb); autoLabel.appendChild(autoSpan);
-      item.appendChild(autoLabel);
-      listEl.appendChild(item);
-    });
-  }
-
-  function switchToProfile(p) {
-    activeId = p.id;
-    saveProfiles();
-    fillForm(p);
-    if (p.remember && p.password) {
-      connectWith(p.mode === MODES.CUSTOM ? p.bridge : '', p.code, p.password, {
-        mode: p.mode, name: p.name, remember: p.remember !== false, autoLogin: p.autoLogin,
-      });
-    } else {
-      setStatus('已选择「' + (p.name || p.code) + '」，请输入连接密码后点「连接电脑图库」', false);
-      if (!passInput.value) passInput.focus(); else passInput.select();
-      renderProfiles();
-    }
-  }
-  function renameProfile(p) {
-    const next = prompt('给这台电脑起个名字：', p.name || '我的电脑');
-    if (next === null) return;
-    const clean = String(next).trim().slice(0, 24);
-    if (!clean) return;
-    p.name = clean;
-    saveProfiles();
-    renderProfiles();
-    if (p.id === activeId) nameInput.value = clean;
-  }
-  function changeProfilePassword(p) {
-    const next = prompt('输入「' + (p.name || p.code) + '」的新连接密码（4-64 位字母/数字/符号）：', p.remember ? (p.password || '') : '');
-    if (next === null) return;
-    const clean = String(next).trim();
-    if (!PASS_RE.test(clean)) { alert('密码需为 4-64 位可打印字符（字母/数字/符号，不含空格）'); return; }
-    p.password = clean; p.remember = true;
-    rememberPasswordFor(p);
-    saveProfiles();
-    renderProfiles();
-    if (p.id === activeId) passInput.value = clean;
-    setStatus('已更新「' + (p.name || p.code) + '」的密码（下次连接生效）', false);
-  }
-  function deleteProfile(p) {
-    if (!confirm('删除电脑「' + (p.name || p.code) + '」的保存记录？（不会影响电脑上的照片）')) return;
-    profiles = profiles.filter((x) => x.id !== p.id);
-    removePasswordFor(p.code);
-    if (activeId === p.id) activeId = profiles[0] ? profiles[0].id : '';
-    saveProfiles();
-    renderProfiles();
-    if (activeId) fillForm(activeProfile()); else fillForm(null);
-  }
-
-  // ------------------------------------------------------------------ 扫码（APK 原生相机 → ZXing；网页端提示手动输入）
-  let scanSeq = 0;
-  const scanPending = {};
-  function parseQrPayload(text) {
-    const raw = String(text || '').trim();
-    if (!raw) return null;
-    try {
-      if (raw.startsWith('{')) {
-        const obj = JSON.parse(raw);
-        if (obj && obj.code) {
-          return {
-            mode: obj.mode === MODES.CUSTOM || obj.mode === 'bridge' ? MODES.CUSTOM : MODES.PUBLIC,
-            bridge: obj.bridge || obj.bridge_url || '', code: String(obj.code).toUpperCase(),
-          };
-        }
-      }
-      if (raw.startsWith('photosorter://')) {
-        const q = raw.slice('photosorter://'.length);
-        const qs = q.includes('?') ? q.slice(q.indexOf('?') + 1) : q.replace(/^pair\/?/, '');
-        const sp = new URLSearchParams(qs);
-        const modeText = String(sp.get('mode') || 'public').toLowerCase();
-        const custom = modeText === 'custom' || modeText === 'bridge';
-        return { mode: custom ? MODES.CUSTOM : MODES.PUBLIC,
-          bridge: sp.get('bridge') || sp.get('url') || '', code: String(sp.get('code') || '').toUpperCase() };
-      }
-      if (/^https?:\/\//i.test(raw)) {
-        const u = new URL(raw);
-        const code = u.searchParams.get('code');
-        if (code) {
-          return { mode: MODES.CUSTOM, bridge: u.origin, code: String(code).toUpperCase() };
-        }
-      }
-    } catch (_) {}
-    return null;
-  }
-  window.__psParseQrPayload = parseQrPayload;
-
-  function applyScanned(text, opts) {
-    const info = parseQrPayload(text);
-    if (!info || !CODE_RE.test(info.code || '')) {
-      setStatus('二维码格式无法识别：请扫电脑端「手机连接」弹窗里的二维码', true);
-      return false;
-    }
-    const o = opts || {};
-    if (o.targetProfileId) {
-      const p = profiles.find((x) => x.id === o.targetProfileId);
-      if (p) {
-        const oldCode = p.code;
-        p.code = info.code;
-        p.mode = info.mode;
-        p.bridge = info.mode === MODES.CUSTOM ? normalizeBridge(info.bridge) : '';
-        p.password = '';
-        p.remember = false;
-        p.lastUsedAt = Date.now();
-        // 重新扫码更新配对码：旧码的记住密码/会话标志必须清掉，避免残留
-        if (oldCode) removePasswordFor(oldCode);
-        if (info.code !== oldCode) removePasswordFor(info.code);
-        saveProfiles();
-        fillForm(p);
-        renderProfiles();
-        setStatus('已更新「' + (p.name || p.code) + '」的配对信息：请输入新密码后连接', false);
-        passInput.focus();
-        return true;
-      }
-    }
-    setMode(info.mode, info.mode === MODES.CUSTOM ? normalizeBridge(info.bridge) : '');
-    codeInput.value = info.code;
-    passInput.value = '';
-    if (!nameInput.value) nameInput.value = '我的电脑';
-    setStatus('已扫码识别配对码 ' + info.code + '：请输入连接密码后点「连接电脑图库」', false);
-    rememberInput.checked = true;
-    profileAutoInput.checked = true;
-    passInput.focus();
-    return true;
-  }
-  window.__psQrResult = function onQrResult(callbackId, text, error) {
-    const pending = scanPending[callbackId];
-    delete scanPending[callbackId];
-    if (error) {
-      setStatus(String(error), true);
-      return;
-    }
-    applyScanned(text, pending || {});
-  };
-  function startScan(opts) {
-    const native = nativeBridge();
-    if (!native || typeof native.scanQr !== 'function' || (typeof native.hasQrScanner === 'function' && !native.hasQrScanner())) {
-      setStatus('当前环境不支持相机扫码：请手动输入配对码和密码', true);
-      return;
-    }
-    scanSeq += 1;
-    const cid = 'qr' + scanSeq;
-    scanPending[cid] = opts || {};
-    setStatus('请用系统相机对准电脑屏幕上的二维码拍照…', false);
-    try { native.scanQr(cid); } catch (_) { setStatus('无法启动相机，请手动输入配对码', true); }
-  }
-
-  // ------------------------------------------------------------------ 自动登录 / 预填
-  function autoResume() {
-    // 一次性手动退出标记（退出连接跳转带 manual=1 / sessionStorage）：本次暂停自动登录，稳稳停在设备列表页；
-    // 消费后清除 sessionStorage 标记，下次全新打开 App 仍正常遵循「自动登录」开关。
-    let manualLogout = params.get('manual') === '1' || reason === 'manual';
-    try {
-      if (sessionStorage.getItem('ps_manual_logout') === '1') manualLogout = true;
-      sessionStorage.removeItem('ps_manual_logout');
-    } catch (_) {}
-    if (manualLogout) {
-      const pm = activeProfile();
-      if (pm) fillForm(pm); else setMode(MODES.PUBLIC);
-      setStatus('已退出连接：已保留已保存的电脑档案与记住的密码，本次不自动登录；请选择设备连接或重新扫码', false);
-      return;
-    }
+  // 入口页提示：自动重连（有 bridge+配对码+6 位 PIN 且非 manual/pair_code）已在 <head> 同步 replace 到 index；
+  // 这里只处理需要留在表单页的情况：配对码失效回跳 / 记住地址但缺 PIN / 手动入口（manual）。
+  (function entryHints() {
     if (reason === 'pair_code') {
-      const p = activeProfile();
-      if (p) fillForm(p);
-      setStatus('配对码失效：请在电脑端「手机连接」刷新配对码后重新扫码/输入，已填内容已保留', true);
-      setTimeout(() => { try { codeInput.focus(); codeInput.select(); } catch (_) {} }, 60);
+      // 配对码失效 / 房间不存在：提示重新登记，但保留已填的搭桥地址/配对码/PIN 输入框，
+      // 不再清空抹掉，核对后点「连接电脑图库」即可一键重连。
+      if (!bridgeInput.value) bridgeInput.value = normalizeBridge(params.get('bridge') || '') || '';
+      if (!codeInput.value) codeInput.value = normalizePairCode(params.get('code') || '');
+      const keepCode = normalizePairCode(codeInput.value);
+      const keepPin = keepCode ? String(getStored('ps_p2p_pin:' + keepCode) || '') : '';
+      if (/^\d{6}$/.test(keepPin)) pinInput.value = keepPin;
+      setStatus('配对码失效：请在电脑端「手机连接」重新登记/查看最新配对码，输入框已保留，核对后点「连接电脑图库」一键重连', true);
+      setTimeout(() => { try { codeInput.focus(); } catch (_) {} }, 50);
       return;
     }
-    let autoconnectOff = false;
-    try {
-      autoconnectOff = sessionStorage.getItem('ps_apk_autoconnect_off') === '1';
-      if (autoconnectOff) sessionStorage.removeItem('ps_apk_autoconnect_off');
-    } catch (_) {}
-    const globalAuto = String(getStored(KEY_GLOBAL_AUTO) || '1') !== '0';
-    globalAutoInput.checked = globalAuto;
-    const p = activeProfile();
-    if (autoconnectOff || !p) {
-      if (p) fillForm(p);
-      else setMode(MODES.PUBLIC);
+    if (manual) {
+      setStatus('请核对搭桥地址、配对码与 6 位 PIN 后点「连接电脑图库」', false);
       return;
     }
-    fillForm(p);
-    if (globalAuto && p.autoLogin !== false && p.remember && p.password && PASS_RE.test(p.password)) {
-      setStatus('正在自动登录「' + (p.name || p.code) + '」…', false);
-      setTimeout(() => { connectWith(p.mode === MODES.CUSTOM ? p.bridge : '', p.code, p.password, {
-        mode: p.mode, name: p.name, remember: p.remember !== false, autoLogin: p.autoLogin,
-      }); }, 130);
-    } else if (reason !== 'pair_code') {
-      setStatus('已选中「' + (p.name || p.code) + '」' + (p.remember && p.password ? '' : '，请输入连接密码后点「连接电脑图库」'), false);
+    const savedBridge = normalizeBridge(params.get('bridge') || getStored(KEY_BRIDGE) || '');
+    const savedCode = String(getStored(KEY_CODE) || '').trim().toUpperCase();
+    const savedPin = savedCode ? String(getStored('ps_p2p_pin:' + savedCode) || '') : '';
+    if (savedBridge && savedCode && /^\d{6}$/.test(savedPin)) {
+      // 兜底：极少数环境 <head> 重定向被拦时，body 再触发一次立即跳转（仍无延迟）
+      setStatus('正在自动连接上次的电脑…');
+      window.location.replace(buildTargetUrl(savedBridge, savedCode, false));
+    } else if (savedBridge && savedCode) {
+      setStatus('已记住上次的搭桥地址和配对码，请输入 6 位 PIN 继续', false);
     }
+  })();
+
+  // Item 116：原生相机扫码结果解析（自动识别 code / bridge / lan / pin）
+  function parsePairText(raw) {
+    var out = { code: '', bridge: '', lan: '', pin: '' };
+    var text = String(raw == null ? '' : raw).trim();
+    if (!text) return out;
+    if (text.charAt(0) === '{') {
+      try {
+        var obj = JSON.parse(text);
+        if (obj && typeof obj === 'object') {
+          out.code = normalizePairCode(obj.code || obj.pair_code || '');
+          out.bridge = String(obj.bridge || obj.bridge_url || obj.signal || '').trim();
+          out.lan = String(obj.lan || obj.lan_url || obj.address || obj.url || '').trim();
+          out.pin = String(obj.pin || '').replace(/\D/g, '').slice(0, 6);
+          if (out.code) return out;
+        }
+      } catch (e) {}
+    }
+    var u = null;
+    try { u = new URL(text.replace(/^photosorter:\/\//i, 'https://pair/')); } catch (e) { u = null; }
+    if (u) {
+      out.code = normalizePairCode(u.searchParams.get('code') || u.searchParams.get('pair') || '');
+      out.bridge = String(u.searchParams.get('bridge') || u.searchParams.get('bridge_url') || '').trim();
+      out.pin = String(u.searchParams.get('pin') || '').replace(/\D/g, '').slice(0, 6);
+      if ((u.protocol === 'http:' || u.protocol === 'https:') && u.origin && u.origin !== 'null') out.lan = u.origin;
+      if (u.hash && u.hash.length > 1) {
+        try {
+          var hp = new URLSearchParams(u.hash.slice(1));
+          if (!out.pin) out.pin = String(hp.get('pin') || '').replace(/\D/g, '').slice(0, 6);
+        } catch (e2) {}
+      }
+    }
+    if (!out.code) {
+      var m = text.toUpperCase().match(/\b([A-Z0-9]{20}|[A-Z0-9]{5}(?:-[A-Z0-9]{5}){3})\b/);
+      if (m) out.code = normalizePairCode(m[1]);
+    }
+    return out;
   }
 
-  // ------------------------------------------------------------------ 事件绑定
-  modePublicBtn.addEventListener('click', () => { setMode(MODES.PUBLIC); setStatus(''); });
-  modeCustomBtn.addEventListener('click', () => { setMode(MODES.CUSTOM, bridgeInput.value); setStatus(''); bridgeInput.focus(); });
-  submitBtn.addEventListener('click', connectFromForm);
-  scanBtn.addEventListener('click', () => startScan({}));
-  globalAutoInput.addEventListener('change', () => {
-    setStored(KEY_GLOBAL_AUTO, globalAutoInput.checked ? '1' : '0');
-  });
-  codeInput.addEventListener('input', () => {
-    codeInput.value = codeInput.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 16);
+  window.__psEntryApplyScan = function (bridge, code, pin) {
+    if (bridge) bridgeInput.value = bridge;
+    if (code) codeInput.value = normalizePairCode(code);
+    if (pin) pinInput.value = String(pin).replace(/\D/g, '').slice(0, 6);
+    setStatus('已识别二维码，请核对后点「连接电脑图库」', false);
+  };
+
+  window.__psQrScanned = function (rawArg) {
+    var raw = rawArg;
+    if (typeof raw === 'string') {
+      try {
+        var parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {
+          if (parsed.ok === false) {
+            if (!/取消|cancel/i.test(String(parsed.error || ''))) setStatus('扫码失败：' + (parsed.error || parsed.message || '未知错误'), true);
+            return false;
+          }
+          if (typeof parsed.text === 'string') raw = parsed.text;
+          else if (typeof parsed.raw === 'string') raw = parsed.raw;
+        }
+      } catch (e) {}
+    }
+    var info = parsePairText(raw);
+    if (!info.code) { setStatus('二维码里没有配对码，请扫描电脑端「手机连接」里的配对二维码', true); return false; }
+    bridgeInput.value = info.bridge || bridgeInput.value || DEFAULT_BEACON;
+    codeInput.value = info.code;
+    if (info.pin) {
+      pinInput.value = info.pin;
+      setStatus('已识别二维码，正在连接电脑…', false);
+      connectWith(bridgeInput.value, codeInput.value, pinInput.value);
+      return true;
+    }
+    setStatus('已识别配对码，请输入 6 位 PIN 完成连接', false);
+    try { pinInput.focus(); } catch (e) {}
+    return true;
+  };
+
+  var scanBtn = document.getElementById('btn-scan-qr');
+  if (scanBtn) {
+    scanBtn.addEventListener('click', function () {
+      try {
+        var nb = window.PhotoSorterAndroid;
+        if (nb && typeof nb.scanQrCode === 'function') {
+          var ret = nb.scanQrCode();
+          var obj = null;
+          try { obj = typeof ret === 'string' ? JSON.parse(ret) : ret; } catch (e1) { obj = null; }
+          if (obj && obj.started === true) return;
+          if (obj && obj.ok === false) { setStatus('扫码失败：' + (obj.error || '未知错误'), true); return; }
+          if (typeof ret === 'string' && ret) window.__psQrScanned(ret);
+          return;
+        }
+      } catch (e) {}
+      setStatus('当前环境不能打开相机扫码：请在安卓 App 内使用，或手动输入配对码与 PIN', true);
+    });
+  }
+
+  // URL fragment 里可能带 #pin=（扫码/配对链接），预填到 PIN 框
+  try {
+    if (location.hash && location.hash.length > 1) {
+      var hp0 = new URLSearchParams(location.hash.slice(1));
+      var fp = String(hp0.get('pin') || '').replace(/\D/g, '').slice(0, 6);
+      if (fp) pinInput.value = fp;
+    }
+  } catch (e) {}
+
+  submitBtn.addEventListener('click', connect);
+  pinInput.addEventListener('input', () => {
+    pinInput.value = pinInput.value.replace(/\D/g, '').slice(0, 6);
     setStatus('');
   });
-  passInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); connectFromForm(); } });
-  codeInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); passInput.focus(); } });
-  window.__psHandleAndroidBack = function onEntryBack() { return false; };
-
-  loadProfiles();
-  renderProfiles();
-  if (params.get('bridge') && params.get('bridge') !== 'public') {
-    const pb = normalizeBridge(params.get('bridge'));
-    if (pb) setMode(MODES.CUSTOM, pb);
-  }
-  if (params.get('code')) codeInput.value = String(params.get('code') || '').toUpperCase();
-  autoResume();
-  if (params.get('scan') === '1') {
-    setTimeout(() => { try { startScan({}); } catch (_) {} }, 350);
-  }
+  codeInput.addEventListener('input', () => {
+    codeInput.value = normalizePairCode(codeInput.value).replace(/[^A-Z0-9]/g, '').slice(0, 32);
+    setStatus('');
+  });
+  pinInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); connect(); } });
+  window.__psHandleAndroidBack = function onEntryBack() {
+    return false;   // 入口页按返回交还系统（退出 App）
+  };
 })();
 </script>
 </body>

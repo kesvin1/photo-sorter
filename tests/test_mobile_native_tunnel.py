@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-r"""Android 原生加密 UDP 隧道的前端（p2p_client.js）行为测试（Playwright/msedge）。
+r"""Android 原生加密 UDP 隧道的前端（p2p_client.js）行为测试（Item 90 Part 2，Playwright/msedge）。
 
 
 通过注入假的 window.PhotoSorterAndroid（nativeTunnelConnect / nativeTunnelStatus / nativeTunnelClose）
@@ -9,7 +9,7 @@ r"""Android 原生加密 UDP 隧道的前端（p2p_client.js）行为测试（Pl
 2. 原生模式请求经本地回环代理（/api/state、/api/trash、Range 头转发、streaming onChunk），
    非白名单写请求本地 403 readonly_mode 且不打到代理；
 3. 原生 UDP 超时/打洞失败 → 自动回落第 3 级 WebRTC（发出 offer 信令），并关闭原生隧道；
-4. 连接密码鉴权失败 → badge「⚡ 原生加密直连 · 需要连接密码」→ 重新输入正确连接密码后恢复原生直连。
+4. PIN 鉴权失败 → badge「⚡ 原生加密直连 · 需要 PIN」→ 重新输入正确 PIN 后恢复原生直连。
 """
 from __future__ import annotations
 
@@ -348,7 +348,7 @@ class MobileNativeTunnelJsTests(unittest.TestCase):
           return '{"ok":true}';
         }
         status = { ok: true, state: 'auth_failed', connected: false, authOk: false,
-                   error: '连接密码不正确，还可以尝试 4 次', status: 401, remaining: 4, retryAfter: 0 };
+                   error: 'PIN 不正确，还可以尝试 4 次', status: 401, remaining: 4, retryAfter: 0 };
         return '{"ok":true}';
       }
       status = { ok: true, state: 'failed', connected: false, authOk: false,
@@ -443,7 +443,7 @@ class MobileNativeTunnelJsTests(unittest.TestCase):
         return '{"ok":true}';
       }
       status = { ok: true, state: 'auth_failed', connected: false, authOk: false,
-                 error: '连接密码不正确，还可以尝试 4 次', status: 401, remaining: 4, retryAfter: 0,
+                 error: 'PIN 不正确，还可以尝试 4 次', status: 401, remaining: 4, retryAfter: 0,
                  proxyPort: PROXY_PORT, proxyToken: PROXY_TOKEN };
       return '{"ok":true}';
     },
@@ -516,6 +516,29 @@ class MobileNativeTunnelJsTests(unittest.TestCase):
             self.assertEqual(trash_res["body"]["method"], "POST")
             self.assertIn('"ids":["p1"]', trash_res["body"]["body"])
 
+            # 手机整理写白名单：原生隧道适配器与后端 MOBILE_WRITE_PATHS 对齐放行
+            mobile_writes = (
+                ("/api/favorite", {"ids": ["p1"]}),
+                ("/api/categories/add", {"name": "人物"}),
+                ("/api/classify", {"id": "p1", "hotkey": "1"}),
+                ("/api/classify-batch", {"ids": ["p1"], "hotkey": "1"}),
+                ("/api/mobile/quick-buttons",
+                 {"buttons": [{"key": "1", "target": "人物"},
+                              {"key": "2", "target": ""}]}),
+                ("/api/undo", {}),
+            )
+            for path, payload in mobile_writes:
+                res = page.evaluate("""async ([path, payload]) => {
+                  const r = await window.fetch(path, {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload),
+                  });
+                  return { status: r.status, body: await r.json() };
+                }""", [path, payload])
+                self.assertEqual(res["status"], 200, (path, res))
+                self.assertEqual(res["body"]["via"], "native-proxy", path)
+                self.assertEqual(res["body"]["path"], path, path)
+
             denied = page.evaluate("""async () => {
               const res = await window.fetch('/api/category/add', {
                 method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -551,6 +574,8 @@ class MobileNativeTunnelJsTests(unittest.TestCase):
                 paths = [(r["method"], r["path"]) for r in rows]
             self.assertIn(("GET", "/api/state"), paths)
             self.assertIn(("POST", "/api/trash"), paths)
+            for path, _payload in mobile_writes:
+                self.assertIn(("POST", path), paths)
             self.assertIn(("GET", "/api/file?id=f1"), paths)
             self.assertNotIn(("POST", "/api/category/add"), paths)
             self.assertTrue(rows)
@@ -634,7 +659,7 @@ class MobileNativeTunnelJsTests(unittest.TestCase):
                 timeout=10000)
             page.wait_for_function(
                 "() => (document.getElementById('p2p-readonly-badge') || {}).textContent === "
-                "'⚡ 原生加密直连 · 需要连接密码'", timeout=5000)
+                "'⚡ 原生加密直连 · 需要 PIN'", timeout=5000)
             before = page.evaluate("""() => ({
               conn: window.P2PClient.connectionInfo(),
               badge: document.getElementById('p2p-readonly-badge').textContent,
@@ -642,8 +667,8 @@ class MobileNativeTunnelJsTests(unittest.TestCase):
               remaining: window.P2PClient.current.authError ? window.P2PClient.current.authError.remaining : 0,
             })""")
             self.assertEqual(before["conn"]["state"], "auth_needed")
-            self.assertEqual(before["badge"], "⚡ 原生加密直连 · 需要连接密码")
-            self.assertIn("连接密码不正确", before["authError"])
+            self.assertEqual(before["badge"], "⚡ 原生加密直连 · 需要 PIN")
+            self.assertIn("PIN 不正确", before["authError"])
             self.assertEqual(before["remaining"], 4)
 
             retry = page.evaluate("""async () => {
@@ -807,7 +832,7 @@ class MobileNativeTunnelJsTests(unittest.TestCase):
             page.click("#mobile-pin-submit")
             page.wait_for_function(
                 "() => ((document.getElementById('mobile-pin-error') || {}).textContent || '')"
-                ".includes('连接密码')", timeout=5000)
+                ".includes('PIN')", timeout=5000)
             self.assertTrue(page.locator("#mobile-pin-overlay").is_visible())
 
             # 正确 PIN：立刻重连并载入图库（location.reload 后持久化 PIN 自动连回）
@@ -820,8 +845,9 @@ class MobileNativeTunnelJsTests(unittest.TestCase):
             page.wait_for_function(
                 "() => window.P2PClient.current.mode === 'native' && "
                 "window.P2PClient.current.authOk && "
-                "(document.getElementById('p2p-readonly-badge') || {}).textContent === "
-                "'⚡ 原生加密直连 · 浏览/下载/删除'", timeout=8000)
+                "((document.getElementById('mobile-conn-pill') || {}).getAttribute"
+                " ? (document.getElementById('mobile-conn-pill').getAttribute('title') || '') : '')"
+                " === '⚡ 原生加密直连 · 浏览/下载/删除 · 分类/收藏'", timeout=8000)
             hidden = page.evaluate(
                 "() => !document.getElementById('mobile-pin-overlay') || "
                 "document.getElementById('mobile-pin-overlay').classList.contains('hidden')")

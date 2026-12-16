@@ -1,17 +1,14 @@
 # -*- coding: utf-8 -*-
 """照片筛选器 · 运行期托管（作业对象 / 单实例 / 健康检查 / 子服务）。
 
-三件套：
+
+复用 同类项目 已经踩过坑的三件套：
   1. Windows 作业对象 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`：客户端进程句柄一关
      （正常退出 / 崩溃 / 任务管理器强杀），服务与浏览器进程整棵一起消失，不留孤儿。
   2. 命名互斥体单实例：`Local\\PhotoSorter-Client-<app_home hash>`；
      第二次启动只把已有窗口顶到前台，不重复起服务。
   3. 真健康检查：起服务后真去 `/api/health` 问到 ok 才算起来；进程启动即崩
      立刻报错，不傻等超时。
-
-冻结兼容（PyInstaller onedir）：`getattr(sys, "frozen", False)` 时用
-`[sys.executable, "--serve", ...]` 自调用拉起子服务，不依赖外部 pythonw.exe
-或源码里的 server.py 文件。
 
 只用标准库；import 本模块无副作用。
 """
@@ -136,9 +133,13 @@ class KillOnCloseJob:
 
 
 # ---------------------------------------------------------------- 单实例
+def instance_tag(app_home=None) -> str:
+    """按 app_home 稳定生成 12 位 tag（单实例互斥体与托盘消息窗口共用）。"""
+    return hashlib.sha1(str(app_home or "").lower().encode("utf-8")).hexdigest()[:12]
+
+
 def instance_mutex_name(app_home=None) -> str:
-    tag = hashlib.sha1(str(app_home or "").lower().encode("utf-8")).hexdigest()[:12]
-    return r"Local\PhotoSorter-Client-%s" % tag
+    return r"Local\PhotoSorter-Client-%s" % instance_tag(app_home)
 
 
 class InstanceLock:
@@ -321,10 +322,7 @@ class Service:
 
 
 class Supervisor:
-    """拉起本地子服务，绑定失败自动换端口重试（绝不杀占用端口的进程）。
-
-    源码运行启动 `server.py`；冻结包用 `[sys.executable, "--serve", ...]` 自调用。
-    """
+    """拉起一个 server.py，绑定失败自动换端口重试（绝不杀占用端口的进程）。"""
 
     def __init__(self, script, cwd, log_dir, app_home, port=None,
                  foreground=False, library="", retries=3, lan=False, bridge_url=""):

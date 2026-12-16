@@ -35,7 +35,6 @@ tasks.withType(JavaCompile).configureEach {
 
 dependencies {
     implementation 'androidx.webkit:webkit:1.11.0'
-    implementation files('libs/core-3.5.3.jar')
 }
 
 def webSourceDir = rootProject.file('../web')
@@ -45,7 +44,7 @@ tasks.register('syncWebAssets', Copy) {
     // 把仓库里的前端资源 + 专用移动入口页打入 APK assets/，运行时由 WebViewAssetLoader 从
     // https://appassets.androidplatform.net/assets/... 提供
     from(webSourceDir) {
-        include 'index.html', 'app.js', 'style.css', 'mobile.css', 'mobile.js', 'p2p_client.js', 'public_signal.js', 'qr.js'
+        include 'index.html', 'app.js', 'style.css', 'mobile.css', 'mobile.js', 'p2p_client.js', 'sponsor_qr.png'
     }
     from(entrySourceFile) {
         rename 'mobile-entry.html', 'entry.html'

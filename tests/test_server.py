@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 r"""HTTP 层集成测试：API 全流程 / 路径穿越 / 跨站写保护 / 回收站与撤回。
 
-全部在临时目录里跑，服务绑 127.0.0.1 的随机端口；不碰真实图库与
+
+全部在临时目录里跑，服务绑 127.0.0.1 的随机端口；不碰用户真实图库与
 %LOCALAPPDATA%\\PhotoSorter。
 """
 from __future__ import annotations
@@ -16,6 +17,7 @@ import threading
 import time
 import unittest
 from datetime import datetime, timedelta
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -46,7 +48,7 @@ class ServerTests(unittest.TestCase):
         self.state = server.AppState(paths.config_file(self.home), self.home,
                                      log=lambda m: None, load_last=False)
         self.state.open_library(str(self.lib))
-        # 默认 0 个预设分类；这些用例测的是「已有分类」的常规流程，
+        # 用户要求默认 0 个预设分类；这些用例测的是「已有分类」的常规流程，
         # 所以显式建 9 个（1~9 号槽位，0 号留空给「添加分类」）。
         self.state.save_categories([
             {"name": n} for n in ("人物", "风景", "美食", "截图", "文档",
@@ -168,6 +170,15 @@ class ServerTests(unittest.TestCase):
         self.assertTrue(st["paths"]["config"].startswith(str(self.home)))
         self.assertEqual(st["undo_depth"], 0)
 
+    def test_sponsor_qr_static_served_as_png(self):
+        """支持作者赞赏码静态资源：静态服务必须返回 200 + image/png 且字节与文件一致。"""
+        status, hs, raw = self.get("/sponsor_qr.png")
+        self.assertEqual(status, 200)
+        self.assertEqual(hs.get("content-type"), "image/png")
+        expected = (ROOT / "web" / "sponsor_qr.png").read_bytes()
+        self.assertGreater(len(expected), 1000)
+        self.assertEqual(raw, expected)
+
     def test_page_ping_reaches_health(self):
         status, _ = self.jpost("/api/page/ping")
         self.assertEqual(status, 200)
@@ -215,7 +226,7 @@ class ServerTests(unittest.TestCase):
         payload = st.state_payload()
         self.assertTrue(all(not c["enabled"] and c["name"] == ""
                             for c in payload["counts"]["categories"]),
-                        "新图库/首次打开默认 0 个预设分类")
+                        "用户要求新图库/首次打开 0 个预设分类")
         self.assertEqual(payload["counts"]["unclassified"], 1)
         result = st.add_category("人物")
         self.assertEqual(result["category"]["hotkey"], "1",
@@ -487,7 +498,8 @@ class ServerTests(unittest.TestCase):
         status, data = self.jget("/api/browse")
         self.assertEqual(status, 200, data)
         self.assertTrue(data["is_root"])
-        self.assertEqual([d["name"] for d in data["dirs"]], ["人物"])
+        self.assertEqual([d["name"] for d in data["dirs"]],
+                         ["人物", library.FAVORITES_DIR, library.UNCLASSIFIED_DIR])
         self.assertEqual(data["dirs"][0]["count"], 1)
         self.assertEqual([p["name"] for p in data["photos"]], ["c.webp", "b.png", "a.jpg"])
         self.assertEqual(data["total"], 3)
@@ -697,6 +709,49 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(status, 400, "已经在收藏夹里的照片不能再次收藏")
         self.assertIn("已经在收藏夹", data["error"])
 
+    def test_favorite_same_photo_twice_is_idempotent_no_copy2(self):
+        """Item 113：同一张照片重复收藏（重复上滑/App 重启后再次上滑）不再生成 xxx (2).jpg 副本。"""
+        target = [p for p in self.jget("/api/unclassified")[1]["photos"]
+                  if p["name"] == "a.jpg"][0]
+        status, data = self.jpost("/api/favorite", {"ids": [target["id"]]})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(len(data["copied"]), 1)
+        self.assertEqual(len(data.get("already") or []), 0)
+        self.assertEqual(data["undo_depth"], 1)
+        status, again = self.jpost("/api/favorite", {"ids": [target["id"]]})
+        self.assertEqual(status, 200, again)
+        self.assertEqual(len(again["copied"]), 0, "第二次收藏不应再复制")
+        self.assertEqual(len(again["already"]), 1)
+        self.assertEqual(again["already"][0]["dest_rel"], "收藏夹/a.jpg")
+        self.assertTrue(again["already"][0]["already"])
+        self.assertEqual(again["undo_depth"], 1, "幂等收藏不应再压一条撤回记录")
+        self.assertEqual(sorted(p.name for p in (self.lib / "收藏夹").iterdir()),
+                         ["a.jpg"], "不得生成 a (2).jpg 重复副本")
+        status, st = self.jget("/api/state")
+        self.assertEqual(st["counts"]["favorites"], 1)
+        # 撤回仍只删那一份真实复制出来的副本
+        status, undo = self.jpost("/api/undo")
+        self.assertEqual(status, 200, undo)
+        self.assertFalse((self.lib / "收藏夹" / "a.jpg").exists())
+        self.assertTrue((self.lib / "a.jpg").exists())
+        # __action:favorite 动作分类（/api/classify target=__action:favorite）同样幂等且不会压一条会误删旧副本的撤回
+        status, act1 = self.jpost("/api/classify", {
+            "id": target["id"], "target": "__action:favorite", "mode": "copy"})
+        self.assertEqual(status, 200, act1)
+        self.assertEqual(len(act1["copied"]), 1, act1)
+        self.assertEqual(act1["undo_depth"], 1, act1)
+        status, act2 = self.jpost("/api/classify", {
+            "id": target["id"], "target": "__action:favorite", "mode": "copy"})
+        self.assertEqual(status, 200, act2)
+        self.assertEqual(len(act2["copied"]), 0, act2)
+        self.assertEqual(len(act2["already"]), 1, act2)
+        self.assertEqual(act2["undo_depth"], 1, act2)
+        self.assertEqual(sorted(p.name for p in (self.lib / "收藏夹").iterdir()),
+                         ["a.jpg"])
+        status, undo2 = self.jpost("/api/undo")
+        self.assertTrue(undo2["ok"], undo2)
+        self.assertFalse((self.lib / "收藏夹" / "a.jpg").exists())
+
     def test_favorites_page(self):
         photos = self.jget("/api/unclassified")[1]["photos"]
         ids = [p["id"] for p in photos if p["name"] in ("a.jpg", "b.png")]
@@ -801,7 +856,9 @@ class ServerTests(unittest.TestCase):
         status, _ = self.jpost("/api/favorite", {"ids": [target]},
                                headers={"Origin": "http://evil.example"})
         self.assertEqual(status, 403)
-        self.assertFalse((self.lib / "收藏夹").exists())
+        self.assertTrue((self.lib / "收藏夹").is_dir(), "收藏夹实体目录打开图库即创建")
+        self.assertEqual(list((self.lib / "收藏夹").iterdir()), [],
+                         "被写保护拦下后没有复制任何文件")
 
     # ------------------------------------------------------------ 回收站 / 撤回
     def test_delete_moves_to_trash_and_undo_restores(self):
@@ -1101,7 +1158,7 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(len(data["cleanup"]["removed"]), 1)
         self.assertEqual(self.state.undo.depth(), 0)
 
-    # ------------------------------------------------------------ 复制撤回身份校验 + 撤回栈健壮性
+    # ------------------------------------------------------------ Item 74：复制撤回身份校验 + 撤回栈健壮性
     def test_copy_undo_rejects_modified_copy_and_keeps_entry(self):
         target = [p for p in self.jget("/api/unclassified")[1]["photos"]
                   if p["name"] == "a.jpg"][0]
@@ -1441,12 +1498,11 @@ class ServerTests(unittest.TestCase):
         st.open_library(str(self.lib))
         self.assertEqual(st.root, self.lib.resolve())
 
-    def test_new_library_does_not_inherit_categories_explicit_import(self):
+    def test_categories_saved_per_library_without_blind_inheritance(self):
         status, data = self.jpost("/api/categories", {"categories": [
             {"name": "甲"}, {"name": "乙"}]})
         self.assertEqual(status, 200, data)
         self.assertEqual([c["name"] for c in data["categories"][:2]], ["甲", "乙"])
-        self.assertEqual(data["state"]["last_categories_count"], 2)
 
         lib2 = self.tmp / "lib2"
         lib2.mkdir()
@@ -1454,38 +1510,185 @@ class ServerTests(unittest.TestCase):
         status, data = self.jpost("/api/library", {"path": str(lib2)})
         self.assertEqual(status, 200, data)
         self.assertEqual(data["state"]["counts"]["categories"], [],
-                         "打开从未配置过的新图库默认空分类，不能隐式继承旧图库")
-        self.assertEqual(data["state"]["last_categories_count"], 2)
+                         "没配过类目的新图库不能沿用上一个图库的分类")
+        self.assertEqual(self.jget("/api/categories")[1]["categories"], [])
 
-        # 显式点击「导入上次分类配置」才复制上一次保存的分类
-        status, data = self.jpost("/api/categories/import-last", {})
-        self.assertEqual(status, 200, data)
-        names = [c["name"] for c in data["state"]["counts"]["categories"][:2]]
-        self.assertEqual(names, ["甲", "乙"])
-        self.assertEqual(data["state"]["counts"]["categories"][0]["hotkey"], "1")
-
-        # 当前图库已有分类时拒绝再次导入覆盖
-        status, data = self.jpost("/api/categories/import-last", {})
-        self.assertEqual(status, 409, data)
-
-        # 新图库独立保存自己的分类，不影响旧图库
         self.jpost("/api/categories", {"categories": [{"name": "丙"}]})
         status, data = self.jpost("/api/library", {"path": str(self.lib)})
-        self.assertEqual([c["name"] for c in data["state"]["counts"]["categories"][:1]], ["甲"])
+        self.assertEqual([c["name"] for c in data["state"]["counts"]["categories"][:2]],
+                         ["甲", "乙"])
+        status, data = self.jpost("/api/library", {"path": str(lib2)})
+        self.assertEqual([c["name"] for c in self.jget("/api/categories")[1]["categories"]],
+                         ["丙"])
 
-    def test_import_last_categories_without_history_is_409(self):
-        lib_empty = self.tmp / "lib-empty"
+    def test_folder_sync_open_refresh_recursive_and_no_cross_library_inheritance(self):
+        """Item 109：打开/切换/重扫图库自动把根目录一级子文件夹补齐为分类；
+        多级子文件夹递归透传 targets/browse；未分类不重复计入；新图库不沿用旧图库分类。"""
+        lib_a = self.tmp / "lib-folder-sync-a"
+        lib_a.mkdir()
+        self._photo("root.jpg", when(2026, 1, 1), root=lib_a)
+        self._photo("A/B/C/inside.jpg", when(2026, 1, 2), root=lib_a)
+        self._photo("A/B/C/D/deep.jpg", when(2026, 1, 3), root=lib_a)
+        self._photo("A/top.jpg", when(2026, 1, 4), root=lib_a)
+        self._photo("未分类/todo.jpg", when(2026, 1, 5), root=lib_a)
+        self._photo("收藏夹/fav.jpg", when(2026, 1, 6), root=lib_a)
+        (lib_a / library.DEFAULT_TRASH_DIR).mkdir()
+        status, data = self.jpost("/api/library", {"path": str(lib_a)})
+        self.assertEqual(status, 200, data)
+        cats = self.jget("/api/state")[1]["categories"]
+        self.assertEqual([c["name"] for c in cats], ["A"],
+                         "只自动登记真实一级文件夹 A（跳过未分类/收藏夹/回收站），不恢复 9 预设")
+        auto = cats[0]
+        self.assertEqual((auto["name"], auto["folder"], auto["hotkey"], auto["enabled"]),
+                         ("A", "A", "", True))
+        self.assertTrue(auto["id"])
+        persisted = config_mod.Config.load(paths.config_file(self.home)).categories_for(lib_a)
+        self.assertEqual([(c["name"], c["folder"], c["hotkey"], c["enabled"]) for c in persisted],
+                         [("A", "A", "", True)], "自动发现的分类必须落盘到该图库专属配置")
+
+        # 递归：targets 返回 A / A/B / A/B/C / A/B/C/D，browse 逐级进入并带父级路径
+        targets = {t["path"]: t for t in self.jget("/api/targets")[1]["targets"]}
+        for path, depth, is_top in (("A", 1, True), ("A/B", 2, False),
+                                    ("A/B/C", 3, False), ("A/B/C/D", 4, False)):
+            self.assertIn(path, targets)
+            self.assertEqual(targets[path]["depth"], depth, path)
+            self.assertEqual(targets[path]["is_top"], is_top, path)
+        self.assertEqual(targets["A"]["slot_id"], auto["id"])
+        self.assertEqual(targets["A"]["count"], 3, "A 计数含整棵子树")
+        self.assertEqual(targets["A/B/C/D"]["count"], 1)
+        status, page = self.jget("/api/browse", dir="A")
+        self.assertEqual(status, 200)
+        self.assertEqual([d["name"] for d in page["dirs"]], ["B"])
+        self.assertEqual([p["name"] for p in page["photos"]], ["top.jpg"])
+        status, page = self.jget("/api/browse", dir="A/B/C")
+        self.assertEqual(status, 200)
+        self.assertEqual([d["name"] for d in page["dirs"]], ["D"])
+        self.assertEqual([p["name"] for p in page["photos"]], ["inside.jpg"])
+        self.assertEqual(page["parent"], "A/B")
+        status, page = self.jget("/api/browse", dir="A/B/C/D")
+        self.assertEqual(status, 200)
+        self.assertEqual([p["name"] for p in page["photos"]], ["deep.jpg"])
+
+        # unclassified 不重复计入 A 内照片；未分类文件夹仍算未分类；收藏夹不算
+        status, unc = self.jget("/api/unclassified", limit=50)
+        self.assertEqual(status, 200)
+        self.assertEqual(sorted(p["name"] for p in unc["photos"]), ["root.jpg", "todo.jpg"])
+        self.assertEqual(unc["all_total"], 2)
+        counts = self.jget("/api/state")[1]["counts"]
+        self.assertEqual(counts["unclassified"], 2)
+        self.assertEqual(counts["categories"][0]["count"], 3)
+
+        # 切换到无子目录的新图库：不沿用 A，保持 0 个分类
+        lib_empty = self.tmp / "lib-folder-sync-empty"
         lib_empty.mkdir()
+        self._photo("only.jpg", when(2026, 2, 1), root=lib_empty)
         status, data = self.jpost("/api/library", {"path": str(lib_empty)})
         self.assertEqual(status, 200, data)
-        # self.lib 与 lib_empty 都没有配过分类（全局 categories 为空）
-        state = server.AppState(paths.config_file(self.tmp / "home-empty-import"),
-                                self.tmp / "home-empty-import",
-                                log=lambda m: None, load_last=False)
-        state.open_library(str(lib_empty))
-        with self.assertRaises(server.ApiError) as ctx:
-            state.import_last_categories()
-        self.assertEqual(ctx.exception.status, 409)
+        self.assertEqual(self.jget("/api/state")[1]["categories"], [],
+                         "全新空图库保持 0 个分类，不沿用上一个图库的 A")
+        self.assertEqual(self.jget("/api/unclassified")[1]["all_total"], 1)
+
+        # 外部新建目录 → refresh（rescan）自动补齐
+        self._photo("Zext/Sub/x.jpg", when(2026, 2, 2), root=lib_empty)
+        status, data = self.jpost("/api/refresh")
+        self.assertEqual(status, 200, data)
+        cats = self.jget("/api/categories")[1]["categories"]
+        self.assertEqual([(c["name"], c["folder"], c["hotkey"], c["enabled"]) for c in cats],
+                         [("Zext", "Zext", "", True)])
+        self.assertEqual(self.jget("/api/unclassified")[1]["all_total"], 1,
+                         "自动登记 Zext 后其照片不再算未分类")
+        tmap = {t["path"]: t for t in self.jget("/api/targets")[1]["targets"]}
+        self.assertIn("Zext/Sub", tmap)
+        self.assertEqual(tmap["Zext/Sub"]["depth"], 2)
+        self.assertTrue((lib_empty / "Zext" / "Sub" / "x.jpg").is_file(), "不移动任何文件")
+
+        # 已有分类顺序/快捷键/启用状态/动作槽位全部保留，只把新目录追加到末尾
+        saved = self.jpost("/api/categories", {"categories": [
+            {"name": "已有槽", "folder": "已有槽", "hotkey": "Q", "enabled": True},
+            {"name": "停用槽", "folder": "停用槽", "hotkey": "W", "enabled": False},
+            {"name": "删除", "folder": config_mod.ACTION_TRASH, "hotkey": "E"},
+            {"name": "不分类", "folder": config_mod.ACTION_SKIP, "hotkey": "R"},
+        ]})[1]["categories"]
+        # Item 115：__action:skip 已恢复为合法动作目标，保存时原样保留
+        self.assertEqual([c["folder"] for c in saved],
+                         ["已有槽", "停用槽", config_mod.ACTION_TRASH, config_mod.ACTION_SKIP])
+        before_existing = [(c["id"], c["folder"], c["name"], c["hotkey"], c["enabled"])
+                           for c in saved]
+        self._photo("Aext/y.jpg", when(2026, 2, 3), root=lib_empty)
+        status, data = self.jpost("/api/refresh")
+        self.assertEqual(status, 200, data)
+        cats = self.jget("/api/categories")[1]["categories"]
+        self.assertEqual([c["folder"] for c in cats],
+                         ["已有槽", "停用槽", config_mod.ACTION_TRASH, config_mod.ACTION_SKIP,
+                          "Aext", "Zext"],
+                         "保留原顺序与动作槽位，新文件夹按稳定顺序追加到末尾")
+        self.assertEqual([(c["id"], c["folder"], c["name"], c["hotkey"], c["enabled"])
+                          for c in cats[:4]], before_existing,
+                         "已有槽位的 id/快捷键/启用状态/顺序一个都不变")
+        for c, folder in ((cats[4], "Aext"), (cats[5], "Zext")):
+            self.assertEqual((c["name"], c["folder"], c["hotkey"], c["enabled"]),
+                             (folder, folder, "", True))
+            self.assertTrue(c["id"])
+        self.assertTrue((lib_empty / "Zext" / "Sub" / "x.jpg").is_file())
+        self.assertTrue((lib_empty / "Aext" / "y.jpg").is_file())
+        self.assertEqual(self.jget("/api/unclassified")[1]["all_total"], 1)
+        reloaded = config_mod.Config.load(paths.config_file(self.home)).categories_for(lib_empty)
+        self.assertEqual([c["folder"] for c in reloaded],
+                         ["已有槽", "停用槽", config_mod.ACTION_TRASH, config_mod.ACTION_SKIP,
+                          "Aext", "Zext"])
+
+        # 切回 lib_a：仍从它自己的专属配置恢复 A（不受 lib_empty 影响）
+        status, data = self.jpost("/api/library", {"path": str(lib_a)})
+        self.assertEqual(status, 200, data)
+        self.assertEqual([c["folder"] for c in self.jget("/api/categories")[1]["categories"]],
+                         ["A"])
+        # 再切回 lib_empty：保留下来的顺序/动作槽位/自动目录仍在
+        status, data = self.jpost("/api/library", {"path": str(lib_empty)})
+        self.assertEqual(status, 200, data)
+        self.assertEqual([c["folder"] for c in self.jget("/api/categories")[1]["categories"]],
+                         ["已有槽", "停用槽", config_mod.ACTION_TRASH, config_mod.ACTION_SKIP,
+                          "Aext", "Zext"])
+
+    def test_folder_sync_on_open_preserves_existing_order_hotkeys_enabled_actions(self):
+        """open_library 同步时保留已有分类的名字/顺序/快捷键/启用状态与动作槽位。"""
+        lib = self.tmp / "lib-sync-open-preserve"
+        lib.mkdir()
+        self._photo("已有/a.jpg", when(2026, 3, 1), root=lib)
+        self._photo("新目录/b.jpg", when(2026, 3, 2), root=lib)
+        self._photo("未分类/c.jpg", when(2026, 3, 3), root=lib)
+        self.state.config.set_categories(lib, config_mod.normalize_categories([
+            {"name": "改名后的已有", "folder": "已有", "hotkey": "1", "enabled": True},
+            {"name": "停用分类", "folder": "停用分类", "hotkey": "2", "enabled": False},
+            {"name": "删除", "folder": config_mod.ACTION_TRASH, "hotkey": "3"},
+            {"name": "不分类", "folder": config_mod.ACTION_SKIP, "hotkey": "4"},
+        ], self.state.config.trash_dir_name))
+        status, data = self.jpost("/api/library", {"path": str(lib)})
+        self.assertEqual(status, 200, data)
+        cats = self.jget("/api/categories")[1]["categories"]
+        self.assertEqual([c["folder"] for c in cats],
+                         ["已有", "停用分类", config_mod.ACTION_TRASH, config_mod.ACTION_SKIP, "新目录"])
+        self.assertEqual((cats[0]["name"], cats[0]["hotkey"], cats[0]["enabled"]),
+                         ("改名后的已有", "1", True))
+        self.assertEqual((cats[1]["name"], cats[1]["hotkey"], cats[1]["enabled"]),
+                         ("停用分类", "2", False))
+        self.assertEqual((cats[2]["folder"], cats[2]["name"], cats[2]["hotkey"]),
+                         (config_mod.ACTION_TRASH, "删除", "3"))
+        self.assertEqual((cats[3]["folder"], cats[3]["name"], cats[3]["hotkey"]),
+                         (config_mod.ACTION_SKIP, "不分类", "4"))
+        self.assertEqual((cats[4]["name"], cats[4]["folder"], cats[4]["hotkey"],
+                          cats[4]["enabled"]), ("新目录", "新目录", "", True))
+        self.assertTrue(cats[3]["id"])
+        # 不移动文件；未分类/收藏夹不会变成分类
+        self.assertTrue((lib / "已有" / "a.jpg").is_file())
+        self.assertTrue((lib / "新目录" / "b.jpg").is_file())
+        self.assertTrue((lib / "未分类" / "c.jpg").is_file())
+        self.assertNotIn("未分类", [c["folder"] for c in cats])
+        reloaded = config_mod.Config.load(paths.config_file(self.home)).categories_for(lib)
+        self.assertEqual([c["folder"] for c in reloaded],
+                         ["已有", "停用分类", config_mod.ACTION_TRASH, config_mod.ACTION_SKIP, "新目录"])
+        self.assertEqual([c["id"] for c in reloaded], [c["id"] for c in cats])
+        self.assertEqual(reloaded[0]["name"], "改名后的已有")
+        self.assertFalse(reloaded[1]["enabled"])
 
     def test_settings_persist_to_disk(self):
         status, data = self.jpost("/api/settings", {"page_size": 120, "retention_days": 30})
@@ -1509,16 +1712,16 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(data["state"]["counts"]["unclassified"], 2)
 
     # ------------------------------------------------------------ 默认图库 / 投喂 / 子图库
-    def test_default_library_env_opt_in_created_in_isolated_path(self):
+    def test_default_library_created_in_isolated_path(self):
         old = os.environ.get("PHOTO_SORTER_DEFAULT_LIBRARY")
         try:
-            target = self.tmp / "default-library"
+            target = self.tmp / "图库"
             os.environ["PHOTO_SORTER_DEFAULT_LIBRARY"] = str(target)
             home2 = self.tmp / "home-default"
             st = server.AppState(paths.config_file(home2), home2,
                                  log=lambda m: None, load_last=True)
             self.assertEqual(st.root, target.resolve())
-            self.assertTrue(target.is_dir(), "显式环境变量指定的默认图库不存在时安全创建")
+            self.assertTrue(target.is_dir(), "默认图库不存在要安全创建")
             self.assertEqual(st.config.get("last_library"), str(target.resolve()))
             self.assertEqual(st.counts()["total"], 0)
         finally:
@@ -1526,46 +1729,6 @@ class ServerTests(unittest.TestCase):
                 os.environ.pop("PHOTO_SORTER_DEFAULT_LIBRARY", None)
             else:
                 os.environ["PHOTO_SORTER_DEFAULT_LIBRARY"] = old
-
-    def test_first_launch_without_last_library_stays_on_onboarding(self):
-        """无 last_library 且未显式指定默认图库：停在引导页，不创建任何目录。"""
-        old = os.environ.pop("PHOTO_SORTER_DEFAULT_LIBRARY", None)
-        old_profile = os.environ.get("USERPROFILE")
-        try:
-            fake_home = self.tmp / "fake-home"
-            fake_home.mkdir()
-            os.environ["USERPROFILE"] = str(fake_home)
-            suggested = paths.default_library()
-            self.assertEqual(suggested, fake_home / "Pictures" / "PhotoSorter")
-            self.assertGreater(len(suggested.parts), 3, "建议路径必须是用户目录下的子路径")
-            drive_root = Path(suggested.anchor)
-            listed = True
-            try:
-                before_root = {p.name for p in drive_root.iterdir()}
-            except OSError:
-                listed = False
-                before_root = set()
-            home2 = self.tmp / "home-onboarding"
-            st = server.AppState(paths.config_file(home2), home2,
-                                 log=lambda m: None, load_last=True)
-            self.assertIsNone(st.root, "首次启动必须停在引导页，不能自动打开图库")
-            self.assertEqual(st.categories, [])
-            self.assertEqual(st.counts()["total"], 0)
-            self.assertEqual(st.config.get("last_library"), "")
-            self.assertFalse(suggested.exists(), "默认建议路径不能被自动创建")
-            self.assertFalse((fake_home / "Pictures").exists())
-            if listed:
-                after_root = {p.name for p in drive_root.iterdir()}
-                self.assertEqual(before_root, after_root, "首次启动不得在系统盘根目录建任何目录")
-        finally:
-            if old is None:
-                os.environ.pop("PHOTO_SORTER_DEFAULT_LIBRARY", None)
-            else:
-                os.environ["PHOTO_SORTER_DEFAULT_LIBRARY"] = old
-            if old_profile is None:
-                os.environ.pop("USERPROFILE", None)
-            else:
-                os.environ["USERPROFILE"] = old_profile
 
     def test_feed_endpoint_copies_folder_into_unclassified(self):
         src = self.tmp / "feed-src"
@@ -1594,7 +1757,9 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(data["skipped_count"], 1)
         status, _ = self.jpost("/api/feed", {"paths": [str(self.tmp)]}, auth=False)
         self.assertEqual(status, 403)
-        self.assertFalse((self.lib / "未分类").exists())
+        self.assertTrue((self.lib / "未分类").is_dir(), "未分类实体目录打开图库即创建")
+        self.assertEqual(list((self.lib / "未分类").iterdir()), [],
+                         "被拒绝的投喂不写入任何文件")
 
     def test_feed_upload_raw_bytes_preserves_name_and_mtime(self):
         src = self._real_photo("upload-src.png", when(2026, 4, 1), root=self.tmp)
@@ -1643,6 +1808,126 @@ class ServerTests(unittest.TestCase):
         status, data = self.jpost("/api/subalbum/delete", {"rel": "写真/套图B"})
         self.assertEqual(status, 200, data)
         self.assertFalse((self.lib / "写真" / "套图B").exists())
+
+    def test_classify_move_copy_multilevel_subalbum_targets(self):
+        """POST /api/classify、/api/classify-batch 支持 mode=move|copy 与多级子图库 target；
+        /api/categories/add 支持多级 parent；/api/targets 返回多级 depth/path。"""
+        # 多级子图库：/api/categories/add 带 parent 连续建两级（第二级 parent 用反斜杠验证归一化）
+        status, data = self.jpost("/api/categories/add", {"name": "家人", "parent": "人物"})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["category"]["folder"], "人物/家人")
+        self.assertTrue((self.lib / "人物" / "家人").is_dir())
+        self.assertEqual(len(data["categories"]), 9, "子图库不写入一级分类槽位")
+        status, data = self.jpost("/api/categories/add",
+                                  {"name": "小孩", "parent": "人物\\家人"})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["category"]["folder"], "人物/家人/小孩")
+        self.assertTrue((self.lib / "人物" / "家人" / "小孩").is_dir())
+        # 同名子图库拒绝，不覆盖
+        status, data = self.jpost("/api/categories/add", {"name": "小孩", "parent": "人物/家人"})
+        self.assertEqual(status, 400, data)
+
+        # /api/targets 列出多级子图库（path/depth/is_top/name）
+        status, data = self.jget("/api/targets")
+        self.assertEqual(status, 200, data)
+        tmap = {t["path"]: t for t in data["targets"]}
+        for path, depth, name in (
+                ("人物", 1, "人物"),
+                ("人物/家人", 2, "家人"),
+                ("人物/家人/小孩", 3, "小孩")):
+            self.assertIn(path, tmap)
+            self.assertEqual(tmap[path]["depth"], depth, path)
+            self.assertEqual(tmap[path]["is_top"], depth == 1, path)
+            self.assertEqual(tmap[path]["name"], name, path)
+
+        def unclassified():
+            return {p["name"]: p["id"] for p in self.jget("/api/unclassified")[1]["photos"]}
+
+        ids = unclassified()
+        target = "人物/家人/小孩"
+        # 单张 copy：原图保留，副本进多级子图库；撤回只删副本
+        status, data = self.jpost("/api/classify", {
+            "id": ids["a.jpg"], "target": target, "mode": "copy"})
+        self.assertEqual(status, 200, data)
+        moved = data["moved"]
+        self.assertEqual(moved["mode"], "copy")
+        self.assertEqual(moved["target"], target)
+        self.assertEqual(moved["category"], "小孩")
+        self.assertEqual(moved["dest_rel"], target + "/a.jpg")
+        self.assertTrue((self.lib / "a.jpg").is_file())
+        self.assertTrue((self.lib / "人物" / "家人" / "小孩" / "a.jpg").is_file())
+        self.assertEqual(self.jget("/api/state")[1]["counts"]["total"], 5)
+        status, undo = self.jpost("/api/undo")
+        self.assertEqual(status, 200, undo)
+        self.assertEqual(undo["undone"], "copy_batch")
+        self.assertFalse((self.lib / "人物" / "家人" / "小孩" / "a.jpg").exists())
+        self.assertTrue((self.lib / "a.jpg").is_file())
+        self.assertEqual(self.jget("/api/state")[1]["counts"]["total"], 4)
+
+        # 单张 move：target 用反斜杠也正常归一到多级路径；撤回回到原位
+        status, data = self.jpost("/api/classify", {
+            "id": ids["b.png"], "target": "人物\\家人\\小孩", "mode": "move"})
+        self.assertEqual(status, 200, data)
+        moved = data["moved"]
+        self.assertEqual(moved["mode"], "move")
+        self.assertEqual(moved["target"], target)
+        self.assertEqual(moved["dest_rel"], target + "/b.png")
+        self.assertFalse((self.lib / "b.png").exists())
+        self.assertTrue((self.lib / "人物" / "家人" / "小孩" / "b.png").is_file())
+        status, undo = self.jpost("/api/undo")
+        self.assertEqual(status, 200, undo)
+        self.assertTrue((self.lib / "b.png").is_file())
+        self.assertFalse((self.lib / "人物" / "家人" / "小孩" / "b.png").exists())
+
+        # 批量 copy（新路径 /api/classify-batch）：两张都保留原图 + 副本，一次撤整批
+        batch_ids = [unclassified()["a.jpg"], unclassified()["c.webp"]]
+        status, data = self.jpost("/api/classify-batch", {
+            "ids": batch_ids, "target": target, "mode": "copy"})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["mode"], "copy")
+        self.assertEqual(data["errors"], [])
+        self.assertEqual(len(data["moved"]), 2)
+        self.assertTrue(all(m.get("mode") == "copy" for m in data["moved"]))
+        for name in ("a.jpg", "c.webp"):
+            self.assertTrue((self.lib / name).is_file())
+            self.assertTrue((self.lib / "人物" / "家人" / "小孩" / name).is_file())
+        self.assertEqual(self.jget("/api/state")[1]["counts"]["total"], 6)
+        status, undo = self.jpost("/api/undo")
+        self.assertEqual(status, 200, undo)
+        self.assertEqual(undo["undone"], "copy_batch")
+        for name in ("a.jpg", "c.webp"):
+            self.assertTrue((self.lib / name).is_file())
+            self.assertFalse((self.lib / "人物" / "家人" / "小孩" / name).exists())
+        self.assertEqual(self.jget("/api/state")[1]["counts"]["total"], 4)
+
+        # 批量 move（旧别名 /api/classify/batch）：两张移入多级子图库，一次撤回还原
+        status, data = self.jpost("/api/classify/batch", {
+            "ids": batch_ids, "target": target, "mode": "move"})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["mode"], "move")
+        self.assertEqual(len(data["moved"]), 2)
+        for name in ("a.jpg", "c.webp"):
+            self.assertFalse((self.lib / name).exists())
+            self.assertTrue((self.lib / "人物" / "家人" / "小孩" / name).is_file())
+        status, undo = self.jpost("/api/undo")
+        self.assertEqual(status, 200, undo)
+        self.assertEqual(undo["undone"], "move_batch")
+        for name in ("a.jpg", "c.webp"):
+            self.assertTrue((self.lib / name).is_file())
+            self.assertFalse((self.lib / "人物" / "家人" / "小孩" / name).exists())
+
+        # 非法 mode / 不存在的顶级分类：400 / 404，且不改动文件
+        status, data = self.jpost("/api/classify", {
+            "id": unclassified()["a.jpg"], "target": target, "mode": "hardlink"})
+        self.assertEqual(status, 400, data)
+        status, data = self.jpost("/api/classify-batch", {
+            "ids": batch_ids, "target": target, "mode": "hardlink"})
+        self.assertEqual(status, 400, data)
+        status, data = self.jpost("/api/classify", {
+            "id": unclassified()["a.jpg"], "target": "不存在/深层", "mode": "move"})
+        self.assertEqual(status, 404, data)
+        self.assertTrue((self.lib / "a.jpg").is_file())
+        self.assertFalse((self.lib / "不存在").exists())
 
     def test_subalbum_delete_nonempty_requires_mode_and_moves_to_unclassified(self):
         self.jpost("/api/category/add", {"name": "写真"})
@@ -2075,7 +2360,7 @@ class ServerTests(unittest.TestCase):
         hotkeys = [c["hotkey"] for c in self.state.categories]
         self.assertEqual(len(set(h.lower() for h in hotkeys)), 14)
 
-    # ------------------------------------------------------------ 图库与快捷键解耦
+    # ------------------------------------------------------------ Item 65：图库与快捷键解耦
     def _cats_payload(self, clear_for=()):
         cats = self.jget("/api/categories")[1]["categories"]
         payload = []
@@ -2205,8 +2490,258 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(status, 403)
 
 
+    # ------------------------------------------------------------ Item 116：图库卡片封面
+    def test_category_cover_default_latest_manual_persistence_and_fallback(self):
+        # 新增深层子图库最新照片：默认封面应取含子图库内最新修改的一张
+        self._photo("人物/子/最新.jpg", when(2026, 6, 1))
+        self._photo("人物/子/搬走.jpg", when(2026, 5, 20))
+        status, data = self.jpost("/api/refresh")
+        self.assertEqual(status, 200, data)
+        status, state = self.jget("/api/state")
+        self.assertEqual(status, 200)
+        cats = {c["folder"]: c for c in state["counts"]["categories"]}
+        cover = cats["人物"]["cover"]
+        self.assertEqual(cover["rel"], "人物/子/最新.jpg")
+        self.assertEqual(cover["id"], self.photo_id("人物/子/最新.jpg"))
+        self.assertFalse(cover["manual"])
+        self.assertEqual(cover["source"], "latest")
+        self.assertEqual(cover["mtime"], when(2026, 6, 1))
+
+        # 右键设为封面 → 持久化到配置并立即在 /api/state 生效
+        status, data = self.jpost("/api/category/cover",
+                                  {"category": "人物", "rel": "人物/子/搬走.jpg"})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["cover"]["rel"], "人物/子/搬走.jpg")
+        self.assertTrue(data["cover"]["manual"])
+        status, state = self.jget("/api/state")
+        cover = {c["folder"]: c for c in state["counts"]["categories"]}["人物"]["cover"]
+        self.assertEqual(cover["rel"], "人物/子/搬走.jpg")
+        self.assertTrue(cover["manual"])
+        saved = json.loads(paths.config_file(self.home).read_text(encoding="utf-8"))
+        self.assertTrue(any(book.get("人物") == "人物/子/搬走.jpg"
+                            for book in (saved.get("category_covers") or {}).values()))
+        reloaded = config_mod.Config.load(paths.config_file(self.home))
+        self.assertEqual(reloaded.category_covers_for(self.lib).get("人物"), "人物/子/搬走.jpg")
+
+        # 人工指定封面被移走 → 自动回退到最新一张
+        moved_dest = self.lib / "风景" / "搬走.jpg"
+        moved_dest.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(self.lib / "人物" / "子" / "搬走.jpg", moved_dest)
+        status, data = self.jpost("/api/refresh")
+        self.assertEqual(status, 200, data)
+        status, state = self.jget("/api/state")
+        cover = {c["folder"]: c for c in state["counts"]["categories"]}["人物"]["cover"]
+        self.assertEqual(cover["rel"], "人物/子/最新.jpg")
+        self.assertFalse(cover["manual"])
+        self.assertEqual(cover["source"], "latest")
+
+        # 支持用照片 id 指定子图库内照片作为封面
+        status, data = self.jpost("/api/category/cover",
+                                  {"folder": "人物", "id": self.photo_id("人物/子/最新.jpg")})
+        self.assertEqual(status, 200, data)
+        self.assertTrue(data["cover"]["manual"])
+        self.assertEqual(data["cover"]["rel"], "人物/子/最新.jpg")
+
+        # 边界：跨图库照片 / 不存在的分类 / 无写保护头 / 非图库照片均拒绝
+        status, data = self.jpost("/api/category/cover",
+                                  {"category": "风景", "rel": "人物/子/最新.jpg"})
+        self.assertEqual(status, 400, data)
+        status, data = self.jpost("/api/category/cover",
+                                  {"category": "不存在", "rel": "人物/子/最新.jpg"})
+        self.assertEqual(status, 404, data)
+        status, data = self.jpost("/api/category/cover",
+                                  {"category": "人物", "rel": "人物/子/最新.jpg"}, auth=False)
+        self.assertEqual(status, 403, data)
+        status, data = self.jpost("/api/category/cover",
+                                  {"category": "人物", "rel": "../逃逸.jpg"})
+        self.assertEqual(status, 400, data)
+
+    def test_open_and_rescan_ensure_system_dirs_on_disk(self):
+        fresh_home = self.tmp / "sysdirs-home"
+        fresh = self.tmp / "sysdirs-lib"
+        paths.ensure_app_dirs(fresh_home)
+        fresh.mkdir()
+        st = server.AppState(paths.config_file(fresh_home), fresh_home,
+                             log=lambda _m: None, load_last=False)
+        st.open_library(str(fresh))
+        for name in (library.UNCLASSIFIED_DIR, library.FAVORITES_DIR,
+                     library.DEFAULT_TRASH_DIR):
+            self.assertTrue((fresh / name).is_dir(), "打开新图库应立即创建：%s" % name)
+        # 三个系统实体目录不进入自建分类列表，仍由 discover_top_categories 排除
+        self.assertEqual(st.categories, [])
+        self.assertEqual(library.discover_top_categories(fresh, library.DEFAULT_TRASH_DIR), [])
+        # 手动删掉后重扫（/api/refresh 走的 _rescan）立即补建
+        for name in (library.UNCLASSIFIED_DIR, library.FAVORITES_DIR,
+                     library.DEFAULT_TRASH_DIR):
+            shutil.rmtree(fresh / name)
+        st._rescan()
+        for name in (library.UNCLASSIFIED_DIR, library.FAVORITES_DIR,
+                     library.DEFAULT_TRASH_DIR):
+            self.assertTrue((fresh / name).is_dir(), "重扫应立即补建：%s" % name)
+        # 再次删掉后重新 open_library 也补建
+        for name in (library.UNCLASSIFIED_DIR, library.FAVORITES_DIR,
+                     library.DEFAULT_TRASH_DIR):
+            shutil.rmtree(fresh / name)
+        st.open_library(str(fresh))
+        for name in (library.UNCLASSIFIED_DIR, library.FAVORITES_DIR,
+                     library.DEFAULT_TRASH_DIR):
+            self.assertTrue((fresh / name).is_dir(), "重新打开应立即补建：%s" % name)
+        # 自定义 trash_dir_name：创建当前回收站名而不是默认名
+        custom_home = self.tmp / "sysdirs-custom-home"
+        custom = self.tmp / "sysdirs-custom-lib"
+        paths.ensure_app_dirs(custom_home)
+        custom.mkdir()
+        cfg = config_mod.Config(paths.config_file(custom_home))
+        cfg.data["trash_dir_name"] = "回收站"
+        cfg.save()
+        st2 = server.AppState(paths.config_file(custom_home), custom_home,
+                              log=lambda _m: None, load_last=False)
+        st2.open_library(str(custom))
+        self.assertTrue((custom / library.UNCLASSIFIED_DIR).is_dir())
+        self.assertTrue((custom / library.FAVORITES_DIR).is_dir())
+        self.assertTrue((custom / "回收站").is_dir())
+        self.assertFalse((custom / library.DEFAULT_TRASH_DIR).exists())
+        self.assertEqual(library.discover_top_categories(custom, "回收站"), [])
+
+
+    def test_photo_reveal_loopback_write_guard_and_path_validation(self):
+        called = []
+
+        def fake_reveal(path):
+            called.append(Path(path))
+
+        with mock.patch.object(server, "reveal_in_explorer", side_effect=fake_reveal):
+            status, data = self.jpost("/api/photo/reveal", {"id": self.photo_id("a.jpg")})
+            self.assertEqual(status, 200, data)
+            self.assertTrue(data.get("ok"))
+            self.assertEqual(data.get("rel"), "a.jpg")
+            self.assertEqual(called, [(self.lib / "a.jpg").resolve()])
+
+            status, data = self.jpost("/api/photo/reveal",
+                                      {"id": self.photo_id("a.jpg")}, auth=False)
+            self.assertEqual(status, 403, data)
+            status, data = self.jpost("/api/photo/reveal",
+                                      {"id": self.photo_id("a.jpg")},
+                                      headers={"Origin": "http://evil.example"})
+            self.assertEqual(status, 403, data)
+            with mock.patch.object(server.lan_access, "is_loopback_ip", return_value=False):
+                status, data = self.jpost("/api/photo/reveal", {"id": self.photo_id("a.jpg")})
+                self.assertEqual(status, 403, data)
+
+            for bad in ("", "../escape.jpg", "a/b", "C:/Windows/win.ini"):
+                status, data = self.jpost("/api/photo/reveal", {"id": bad})
+                self.assertIn(status, (400, 403), (bad, data))
+            status, data = self.jpost("/api/photo/reveal",
+                                      {"id": library.photo_id("不存在.jpg")})
+            self.assertEqual(status, 404, data)
+            trash_files = self.lib / library.DEFAULT_TRASH_DIR / "files"
+            trash_files.mkdir(parents=True, exist_ok=True)
+            (trash_files / "x.jpg").write_bytes(b"x")
+            status, data = self.jpost(
+                "/api/photo/reveal",
+                {"id": library.photo_id(library.DEFAULT_TRASH_DIR + "/files/x.jpg")})
+            self.assertIn(status, (403, 409), data)
+            self.assertEqual(len(called), 1,
+                             "被拒绝的请求绝不能触发资源管理器")
+
+        status, hs, raw = self.get("/api/file", id=self.photo_id("a.jpg"), download=1)
+        self.assertEqual(status, 200)
+        disp = str(hs.get("content-disposition") or "")
+        self.assertIn("attachment", disp.lower())
+        self.assertIn("a.jpg", disp)
+        self.assertEqual(raw, (self.lib / "a.jpg").read_bytes())
+
+
+    def test_feed_split_unclassified_gallery_import_and_direct_target(self):
+        # 1) 🗂️ 导入文件夹成图库：保留 相册/京都 层级、不打散进未分类、形成一级/多级图库
+        trip = self.tmp / "gallery-src" / "相册"
+        self._real_photo("gallery-src/相册/京都/古寺.jpg", when(2026, 8, 1),
+                         root=self.tmp, color=(11, 22, 33))
+        self._real_photo("gallery-src/相册/大阪/街景.jpg", when(2026, 8, 2),
+                         root=self.tmp, color=(44, 55, 66))
+        (trip / "说明.txt").write_text("not media", encoding="utf-8")
+        before_total = self.jget("/api/state")[1]["counts"]["total"]
+        status, data = self.jpost("/api/feed", {"paths": [str(trip)], "mode": "gallery"})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["mode"], "gallery")
+        self.assertEqual(data["archived_count"], 2, data)
+        self.assertEqual(data["skipped_count"], 1, data)
+        self.assertEqual(sorted(a["dest_rel"] for a in data["archived"]),
+                         ["相册/京都/古寺.jpg", "相册/大阪/街景.jpg"])
+        self.assertTrue((self.lib / "相册" / "京都" / "古寺.jpg").is_file())
+        self.assertTrue((self.lib / "相册" / "大阪" / "街景.jpg").is_file())
+        self.assertFalse((self.lib / "未分类" / "古寺.jpg").exists())
+        self.assertFalse((self.lib / "未分类" / "相册").exists())
+        cats = {c["folder"] for c in data["state"]["counts"]["categories"]}
+        self.assertIn("相册", cats)
+        self.assertIn("相册", data.get("categories_added", []))
+        tpaths = {t["path"] for t in self.jget("/api/targets")[1]["targets"]}
+        self.assertIn("相册", tpaths)
+        self.assertIn("相册/京都", tpaths)
+        self.assertIn("相册/大阪", tpaths)
+        info = self.jget("/api/photo/info", id=self.photo_id("相册/京都/古寺.jpg"))[1]
+        self.assertEqual(len(info["photo"]["sha256"]), 64,
+                         "导入成图库后元数据账本应记录 SHA-256")
+        self.assertEqual(data["counts"]["total"], before_total + 2)
+        # 重复导入同一文件夹：SHA-256 去重，不再复制副本
+        status, dup = self.jpost("/api/feed", {"paths": [str(trip)], "mode": "gallery"})
+        self.assertEqual(status, 200, dup)
+        self.assertEqual(dup["archived_count"], 0, dup)
+        self.assertEqual(dup["deduped_count"], 2, dup)
+        self.assertEqual(dup["counts"]["total"], before_total + 2)
+        self.assertFalse(list((self.lib / "相册").rglob("* (2).*")))
+
+        # 2) 📥 投喂进未分类：仍统一进 未分类，SHA-256 去重 + 元数据入账
+        loose = self.tmp / "loose-src"
+        self._real_photo("loose-src/零散.jpg", when(2026, 8, 3),
+                         root=self.tmp, color=(77, 88, 99))
+        status, und = self.jpost("/api/feed", {"paths": [str(loose)]})
+        self.assertEqual(status, 200, und)
+        self.assertEqual(und["mode"], "unclassified")
+        self.assertEqual(und["archived_count"], 1, und)
+        self.assertEqual(und["archived"][0]["dest_rel"], "未分类/零散.jpg")
+        self.assertTrue((self.lib / "未分类" / "零散.jpg").is_file())
+        self.assertFalse((self.lib / "相册" / "零散.jpg").exists())
+        und_info = self.jget("/api/photo/info", id=self.photo_id("未分类/零散.jpg"))[1]
+        self.assertEqual(len(und_info["photo"]["sha256"]), 64)
+        status, und2 = self.jpost("/api/feed", {"paths": [str(loose)]})
+        self.assertEqual(status, 200, und2)
+        self.assertEqual(und2["archived_count"], 0, und2)
+        self.assertEqual(und2["deduped_count"], 1, und2)
+        self.assertFalse((self.lib / "未分类" / "零散 (2).jpg").exists())
+
+        # 3) 直接拖拽上传到指定图库（target=人物）：直落指定目录 + SHA-256 去重
+        from urllib.parse import urlencode
+        up_src = self._real_photo("upload-src/直投.jpg", when(2026, 8, 4),
+                                  root=self.tmp, color=(9, 8, 7))
+        raw = up_src.read_bytes()
+        qs = urlencode({"name": "直投.jpg", "rel": "", "refresh": "1", "target": "人物",
+                        "mtime": str(int(when(2026, 8, 4) * 1000))})
+        status, _hs, body = self.req(
+            "POST", "/api/feed/upload?" + qs, body=raw,
+            headers={"X-PhotoSorter": "1", "Content-Type": "application/octet-stream"})
+        direct = json.loads(body.decode("utf-8"))
+        self.assertEqual(status, 200, direct)
+        self.assertFalse(direct.get("duplicate"))
+        self.assertEqual(direct["dest_rel"], "人物/直投.jpg")
+        self.assertTrue((self.lib / "人物" / "直投.jpg").is_file())
+        self.assertFalse((self.lib / "未分类" / "直投.jpg").exists())
+        d_info = self.jget("/api/photo/info", id=self.photo_id("人物/直投.jpg"))[1]
+        self.assertEqual(len(d_info["photo"]["sha256"]), 64)
+        qs2 = urlencode({"name": "直投副本.jpg", "rel": "", "refresh": "1", "target": "人物",
+                         "mtime": str(int(when(2026, 8, 4) * 1000))})
+        status, _hs, body = self.req(
+            "POST", "/api/feed/upload?" + qs2, body=raw,
+            headers={"X-PhotoSorter": "1", "Content-Type": "application/octet-stream"})
+        direct2 = json.loads(body.decode("utf-8"))
+        self.assertEqual(status, 200, direct2)
+        self.assertTrue(direct2.get("duplicate"))
+        self.assertTrue(direct2.get("skipped"))
+        self.assertFalse((self.lib / "人物" / "直投副本.jpg").exists())
+
+
 class VideoServerTests(unittest.TestCase):
-    """视频 MIME / Range 206/416 / 视频缩略图与降级 / 媒体过滤 / 投喂与全链路 API。"""
+    """Item 68：视频 MIME / Range 206/416 / 视频缩略图与降级 / 媒体过滤 / 投喂与全链路 API。"""
 
     PAYLOAD = bytes(range(64))
 
@@ -2444,24 +2979,19 @@ class VideoServerTests(unittest.TestCase):
         token = library.photo_id("real.webm")
         status, hs, raw = self.get("/api/thumb", id=token, w=200)
         self.assertEqual(status, 200)
-        self.assertIn(hs["x-photosorter-thumb"], ("generated", "cache", "fallback"))
-        if hs["x-photosorter-thumb"] == "fallback":
-            # 无桌面会话/解码器的环境（如 CI runner）可能拿不到 Shell 缩略图，
-            # 服务端应干净回退到 SVG 占位而不是 500。
-            self.assertTrue(hs["content-type"].startswith("image/svg+xml"))
-            self.assertIn(b"<svg", raw)
-        else:
-            if os.name == "nt" and server.PIL_AVAILABLE:
-                self.assertEqual(hs["content-type"], "image/webp")
-                self.assertTrue(raw[:4] == b"RIFF" and raw[8:12] == b"WEBP")
-            else:
-                self.assertTrue(hs["content-type"].startswith("image/"))
+        if os.name == "nt" and server.PIL_AVAILABLE:
+            self.assertEqual(hs["content-type"], "image/webp")
+            self.assertIn(hs["x-photosorter-thumb"], ("generated", "cache"))
+            self.assertTrue(raw[:4] == b"RIFF" and raw[8:12] == b"WEBP")
             with PilImage.open(io.BytesIO(raw)) as im:
                 self.assertLessEqual(max(im.size), 400)
             status2, hs2, raw2 = self.get("/api/thumb", id=token, w=200)
             self.assertEqual(status2, 200)
             self.assertEqual(hs2["x-photosorter-thumb"], "cache")
             self.assertEqual(raw2, raw)
+        else:
+            self.assertEqual(hs["x-photosorter-thumb"], "fallback")
+            self.assertIn(b"<svg", raw)
 
     def test_video_thumb_broken_falls_back_svg_not_500(self):
         token = library.photo_id("clip.mp4")       # 内容不是真视频：Shell 提取会失败
@@ -2482,14 +3012,10 @@ class VideoServerTests(unittest.TestCase):
         status, hs, raw = self.get("/api/trash/thumb", id=item["id"], w=180)
         self.assertEqual(status, 200)
         self.assertIn(hs["x-photosorter-thumb"], ("generated", "cache", "fallback"))
-        if hs["x-photosorter-thumb"] == "fallback":
-            self.assertTrue(hs["content-type"].startswith("image/svg+xml"))
-            self.assertIn(b"<svg", raw)
+        if os.name == "nt" and server.PIL_AVAILABLE:
+            self.assertEqual(hs["content-type"], "image/webp")
         else:
-            if os.name == "nt" and server.PIL_AVAILABLE:
-                self.assertEqual(hs["content-type"], "image/webp")
-            else:
-                self.assertIn(hs["content-type"], ("image/jpeg", "image/webp"))
+            self.assertTrue(hs["content-type"].startswith("image/svg+xml"))
 
     # ------------------------------------------------------------ 媒体过滤
     def test_media_filters_browse_unclassified_favorites_category_timeline(self):
@@ -2574,7 +3100,7 @@ class VideoServerTests(unittest.TestCase):
         self.assertEqual(data["total"], before + 2)
 
         # 浏览器上传（原始字节）：真实 webm，保留文件名/mtime
-        fixture = (ROOT / "tests" / "fixtures" / "sample.webm").read_bytes()
+        fixture = (ROOT / "tests" / "fixtures" / "sample.webm").read_bytes() + b"\nunique-feed-upload-test"
         upload_ts = 1710000000000
         from urllib.parse import urlencode
         up_path = "/api/feed/upload?" + urlencode({
@@ -2659,6 +3185,414 @@ class VideoServerTests(unittest.TestCase):
         status, data = self.jpost("/api/photo/rename", {
             "id": library.photo_id("新名字.mp4"), "name": "错扩展名.jpg"})
         self.assertEqual(status, 400, data)
+
+
+class ActionTargetAndQuickButtonsTests(unittest.TestCase):
+    """Item 113+114：内置动作快捷键（删除/复制到收藏夹，旧「不分类」已移除）+ 手机快捷按钮接口。"""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="photo-sorter-action-"))
+        self.home = self.tmp / "home"
+        self.lib = self.tmp / "lib"
+        self.lib.mkdir()
+        paths.ensure_app_dirs(self.home)
+        for name in ("a.jpg", "b.png", "c.webp"):
+            (self.lib / name).write_bytes(b"\x89PNG\r\n\x1a\n" + name.encode() * 3)
+        self.state = server.AppState(paths.config_file(self.home), self.home,
+                                     log=lambda m: None, load_last=False)
+        self.state.open_library(str(self.lib))
+        self.httpd = server.make_server(self.state, port=paths.free_port(0))
+        self.port = self.httpd.server_address[1]
+        self._conn = None
+        self.thread = threading.Thread(target=self.httpd.serve_forever,
+                                       kwargs={"poll_interval": 0.05}, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        try:
+            if self._conn is not None:
+                self._conn.close()
+            self.httpd.shutdown()
+            self.httpd.server_close()
+        finally:
+            self.thread.join(timeout=5)
+            shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def req(self, method, path, body=None, headers=None):
+        h = dict(headers or {})
+        if isinstance(body, (dict, list)):
+            body = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            h.setdefault("Content-Type", "application/json")
+        last = None
+        for attempt in range(3):
+            if self._conn is None:
+                self._conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
+            try:
+                self._conn.request(method, path, body=body, headers=h)
+                resp = self._conn.getresponse()
+                raw = resp.read()
+                hs = {k.lower(): v for k, v in resp.getheaders()}
+                return resp.status, hs, raw
+            except OSError as e:
+                last = e
+                try:
+                    self._conn.close()
+                except Exception:                           # noqa: BLE001
+                    pass
+                self._conn = None
+                time.sleep(0.1 * (attempt + 1))
+        raise last
+
+    def post(self, path, body=None, headers=None):
+        h = {"X-PhotoSorter": "1"}
+        h.update(headers or {})
+        status, _hs, raw = self.req("POST", path, {} if body is None else body, h)
+        try:
+            data = json.loads(raw.decode("utf-8") or "{}")
+        except Exception:                                   # noqa: BLE001
+            data = {}
+        return status, data
+
+    def get(self, path):
+        status, _hs, raw = self.req("GET", path)
+        return status, json.loads(raw.decode("utf-8") or "{}")
+
+    def test_mobile_quick_buttons_state_persist_and_validation(self):
+        status, st = self.get("/api/state")
+        self.assertEqual(status, 200)
+        self.assertEqual(st["mobile_quick_buttons"], [])
+        buttons = [
+            {"target": "人物", "label": "人物"},
+            {"target": "人物/家人", "label": "家人"},
+            {"target": config_mod.ACTION_TRASH, "label": "删除"},
+            {"target": config_mod.ACTION_SKIP, "label": "跳过"},
+            {"target": "风景"},
+        ]
+        status, data = self.post("/api/mobile/quick-buttons",
+                                 {"mobile_quick_buttons": buttons})
+        self.assertEqual(status, 200, data)
+        self.assertTrue(data["ok"])
+        # Item 115：恢复「跳过」(__action:skip) 快捷按钮，5 个全部保留
+        self.assertEqual(len(data["mobile_quick_buttons"]), 5)
+        self.assertEqual(data["mobile_quick_buttons"][2]["target"],
+                         config_mod.ACTION_TRASH)
+        self.assertEqual(data["mobile_quick_buttons"][3],
+                         {"target": config_mod.ACTION_SKIP, "label": "跳过"})
+        self.assertEqual(data["mobile_quick_buttons"][4],
+                         {"target": "风景", "label": "风景"})
+        self.assertIn(config_mod.ACTION_SKIP,
+                      [b["target"] for b in data["mobile_quick_buttons"]])
+        on_disk = json.loads(paths.config_file(self.home).read_text(encoding="utf-8"))
+        self.assertEqual(on_disk["mobile_quick_buttons"], data["mobile_quick_buttons"])
+        status, st = self.get("/api/state")
+        self.assertEqual(status, 200)
+        self.assertEqual(st["mobile_quick_buttons"], data["mobile_quick_buttons"])
+        reloaded = config_mod.Config.load(paths.config_file(self.home))
+        self.assertEqual(reloaded.mobile_quick_buttons, data["mobile_quick_buttons"])
+        # 兼容 buttons 字段别名；__action:skip 作为合法动作目标保存
+        status, data2 = self.post(
+            "/api/mobile/quick-buttons",
+            {"buttons": [{"target": config_mod.ACTION_SKIP, "label": "跳过"}]})
+        self.assertEqual(status, 200, data2)
+        self.assertEqual(data2["mobile_quick_buttons"],
+                         [{"target": config_mod.ACTION_SKIP, "label": "跳过"}])
+        before = data2["mobile_quick_buttons"]
+        invalid_payloads = [
+            {},
+            {"mobile_quick_buttons": "not-list"},
+            {"mobile_quick_buttons": [{"target": "人物", "label": "x"}] * 6},
+            {"mobile_quick_buttons": ["人物"]},
+            {"mobile_quick_buttons": [{"label": "缺目标"}]},
+            {"mobile_quick_buttons": [{"target": "", "label": "空"}]},
+            {"mobile_quick_buttons": [{"target": "__action:evil", "label": "坏"}]},
+            {"mobile_quick_buttons": [{"target": "../escape", "label": "坏"}]},
+            {"mobile_quick_buttons": [{"target": "C:/abs", "label": "坏"}]},
+            {"mobile_quick_buttons": [{"target": "人物", "label": 123}]},
+            {"mobile_quick_buttons": [{"target": "人物", "label": "x" * 65}]},
+        ]
+        for payload in invalid_payloads:
+            status, data = self.post("/api/mobile/quick-buttons", payload)
+            self.assertEqual(status, 400, (payload, data))
+            self.assertFalse(data["ok"], payload)
+        self.assertEqual(self.state.config.mobile_quick_buttons, before)
+        # 前端契约格式：{buttons:[{key:"1".."5", target}]}，空 target 表示未绑定占位，回显保留 key
+        status, data = self.post("/api/mobile/quick-buttons", {"buttons": [
+            {"key": "1", "target": "人物"},
+            {"key": "2", "target": ""},
+            {"key": "3", "target": config_mod.ACTION_SKIP},
+            {"key": "4", "target": ""},
+            {"key": "5", "target": "风景"},
+        ]})
+        self.assertEqual(status, 200, data)
+        self.assertEqual([b["key"] for b in data["mobile_quick_buttons"]],
+                         ["1", "2", "3", "4", "5"])
+        self.assertEqual(data["mobile_quick_buttons"][1],
+                         {"key": "2", "target": "", "label": ""})
+        self.assertEqual(data["mobile_quick_buttons"][2],
+                         {"key": "3", "target": config_mod.ACTION_SKIP, "label": "跳过"},
+                         "Item 115：__action:skip 键位合法保留")
+        self.assertEqual(data["mobile_quick_buttons"][0]["target"], "人物")
+        self.assertEqual(data["mobile_quick_buttons"][4]["target"], "风景")
+        status, st = self.get("/api/state")
+        self.assertEqual(st["mobile_quick_buttons"], data["mobile_quick_buttons"])
+        # 清空允许
+        status, data = self.post("/api/mobile/quick-buttons",
+                                 {"mobile_quick_buttons": []})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["mobile_quick_buttons"], [])
+
+    def test_action_shortcut_targets_classify_batch_undo_and_category_ops(self):
+        status, data = self.post("/api/categories", {"categories": [
+            {"name": "人物", "folder": "人物", "hotkey": "1"},
+            {"name": "删除", "folder": config_mod.ACTION_TRASH, "hotkey": "2"},
+            {"name": "不分类", "folder": config_mod.ACTION_SKIP, "hotkey": "3"},
+        ]})
+        self.assertEqual(status, 200, data)
+        self.assertEqual([c["folder"] for c in data["categories"]],
+                         ["人物", config_mod.ACTION_TRASH, config_mod.ACTION_SKIP])
+        self.assertEqual(len(data["state"]["counts"]["categories"]), 1,
+                         "动作槽位不是分类目录，不计入分类统计")
+        status, st = self.get("/api/state")
+        self.assertEqual(status, 200)
+        # /api/state 必须回显完整 categories（含动作槽位），前端设置页/分拣页据此读回动作键绑定
+        self.assertEqual([c["folder"] for c in st["categories"]],
+                         ["人物", config_mod.ACTION_TRASH, config_mod.ACTION_SKIP])
+        self.assertEqual(len(st["counts"]["categories"]), 1)
+        status, targets = self.get("/api/targets")
+        self.assertEqual(status, 200)
+        target_paths = [t["path"] for t in targets["targets"]]
+        # Item 115：三大系统库（未分类/收藏夹/回收站）+ 跳过置顶，自建图库接在其后
+        self.assertEqual(target_paths[:4],
+                         ["未分类", "收藏夹", config_mod.ACTION_TRASH, config_mod.ACTION_SKIP])
+        for t in targets["targets"][:4]:
+            self.assertTrue(t.get("pinned") and t.get("system"))
+        self.assertIn("人物", target_paths)
+        by_path = {t["path"]: t for t in targets["targets"]}
+        self.assertEqual(by_path[config_mod.ACTION_TRASH]["hotkey"], "2")
+        self.assertTrue(by_path[config_mod.ACTION_TRASH]["action"])
+        self.assertEqual(by_path[config_mod.ACTION_SKIP]["hotkey"], "3")
+        self.assertTrue(by_path[config_mod.ACTION_SKIP]["action"])
+        actions_by_path = {a["path"]: a for a in targets["actions"]}
+        self.assertEqual(actions_by_path[config_mod.ACTION_TRASH]["hotkey"], "2")
+        self.assertEqual(actions_by_path[config_mod.ACTION_SKIP]["hotkey"], "3")
+
+        id_a = library.photo_id("a.jpg")
+        id_b = library.photo_id("b.png")
+        id_c = library.photo_id("c.webp")
+
+        # Item 115：__action:skip 只跳到下一张，不移动文件/不压撤回栈，并记录分类断点
+        status, data = self.post("/api/classify", {"id": id_a, "hotkey": "3"})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["action"], config_mod.ACTION_SKIP)
+        self.assertEqual(len(data["skipped"]), 1)
+        status, data = self.post("/api/classify",
+                                 {"id": id_b, "target": config_mod.ACTION_SKIP})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["action"], config_mod.ACTION_SKIP)
+        status, data = self.post("/api/classify-batch",
+                                 {"ids": [id_a, id_b], "target": config_mod.ACTION_SKIP})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["action"], config_mod.ACTION_SKIP)
+        self.assertEqual(len(data["skipped"]), 2)
+        self.assertEqual(self.state.undo.depth(), 0)
+        self.assertTrue((self.lib / "a.jpg").is_file() and (self.lib / "b.png").is_file())
+        self.assertEqual(self.state.config.get_breakpoint(self.lib), {"rel": "b.png"})
+        # 断点续分：state 暴露 classify_resume，/api/unclassified 返回 resume.index；可重置
+        status, st = self.get("/api/state")
+        self.assertEqual(st["classify_resume"].get("rel"), "b.png")
+        status, page = self.get("/api/unclassified?media=all&limit=10")
+        self.assertEqual(page["resume"]["rel"], "b.png")
+        self.assertGreaterEqual(page["resume"]["index"], 0)
+        status, data = self.post("/api/classify/progress", {"id": id_a})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["classify_resume"]["rel"], "a.jpg")
+        status, data = self.post("/api/classify/progress", {"reset": True})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["classify_resume"], {})
+        self.assertEqual(data["state"]["classify_resume"], {})
+
+        # __action:trash（快捷键）：移入内置回收站，可 /api/undo 撤回
+        status, data = self.post("/api/classify", {"id": id_a, "hotkey": "2"})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["action"], config_mod.ACTION_TRASH)
+        self.assertEqual(len(data["trashed"]), 1)
+        self.assertFalse((self.lib / "a.jpg").exists())
+        self.assertTrue((self.lib / ".photo-sorter-trash" / "index.json").is_file())
+        self.assertEqual(data["undo_depth"], 1)
+        status, undo = self.post("/api/undo")
+        self.assertEqual(status, 200, undo)
+        self.assertEqual(undo["undone"], "trash")
+        self.assertTrue((self.lib / "a.jpg").is_file())
+        self.assertEqual(self.state.undo.depth(), 0)
+
+        # __action:trash（显式 target 批量）：整批一条撤回记录 + 一次撤回
+        status, data = self.post("/api/classify/batch",
+                                 {"ids": [id_a, id_c], "target": config_mod.ACTION_TRASH})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["action"], config_mod.ACTION_TRASH)
+        self.assertEqual(len(data["trashed"]), 2)
+        self.assertFalse((self.lib / "a.jpg").exists())
+        self.assertFalse((self.lib / "c.webp").exists())
+        self.assertEqual(self.state.undo.depth(), 1)
+        status, undo = self.post("/api/undo")
+        self.assertEqual(status, 200, undo)
+        self.assertEqual(undo["undone"], "trash")
+        self.assertEqual(len(undo["restored"]), 2)
+        self.assertTrue((self.lib / "a.jpg").is_file())
+        self.assertTrue((self.lib / "c.webp").is_file())
+
+        # 普通归类 / 批量别名仍正常
+        status, data = self.post("/api/classify",
+                                 {"id": id_b, "hotkey": "1", "mode": "move"})
+        self.assertEqual(status, 200, data)
+        self.assertTrue((self.lib / "人物" / "b.png").is_file())
+        status, undo = self.post("/api/undo")
+        self.assertEqual(status, 200, undo)
+        self.assertTrue((self.lib / "b.png").is_file())
+        status, data = self.post("/api/classify-batch",
+                                 {"ids": [id_b], "hotkey": "1", "mode": "move"})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(len(data["moved"]), 1)
+        status, undo = self.post("/api/undo")
+        self.assertEqual(status, 200, undo)
+        self.assertTrue((self.lib / "b.png").is_file())
+
+        # 新增分类（/api/categories/add 别名）：保留动作槽位，自动快捷键不撞动作键
+        status, data = self.post("/api/categories/add", {"name": "风景"})
+        self.assertEqual(status, 200, data)
+        names = [c["name"] for c in data["categories"]]
+        self.assertEqual(names, ["人物", "删除", "不分类", "风景"])
+        self.assertNotIn(data["category"]["hotkey"], ("1", "2", "3"))
+        # 手机端新建子分类：/api/categories/add 带 parent 时建子图库目录，不再静默建成一级分类
+        status, data = self.post("/api/categories/add", {"name": "家人", "parent": "人物"})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["category"]["folder"], "人物/家人")
+        self.assertTrue((self.lib / "人物" / "家人").is_dir())
+        self.assertNotIn("家人", [c["name"] for c in data["categories"]])
+        # 重命名普通分类：动作槽位位置/目标不变
+        status, data = self.post("/api/category/rename", {"slot": "1", "name": "人像"})
+        self.assertEqual(status, 200, data)
+        self.assertEqual([c["folder"] for c in data["categories"]],
+                         ["人像", config_mod.ACTION_TRASH, config_mod.ACTION_SKIP, "风景"])
+        # 重命名动作槽位：只改显示名，folder 不变
+        action_id = [c for c in self.state.categories
+                     if c["folder"] == config_mod.ACTION_TRASH][0]["id"]
+        status, data = self.post("/api/category/rename",
+                                 {"slot": action_id, "name": "移到回收站"})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["category"]["folder"], config_mod.ACTION_TRASH)
+        self.assertEqual(data["category"]["name"], "移到回收站")
+        # Item 115：系统动作/系统图库不可删除（只能解绑快捷键）——只允许通过 /api/categories 保存解绑
+        status, data = self.post("/api/category/delete", {"slot": action_id})
+        self.assertEqual(status, 403, data)
+        self.assertIn(config_mod.ACTION_TRASH,
+                      [c["folder"] for c in self.state.categories])
+        self.assertTrue((self.lib / "人像").is_dir())
+        status, data = self.post("/api/category/delete", {"slot": "3"})
+        self.assertEqual(status, 403, data)
+        self.assertIn(config_mod.ACTION_SKIP,
+                      [c["folder"] for c in self.state.categories])
+        # 系统实体图库目录不可删除（未分类/收藏夹/回收站）
+        for rel in ("未分类", "收藏夹", ".photo-sorter-trash"):
+            status, data = self.post("/api/dir/delete", {"rel": rel})
+            self.assertEqual(status, 403, (rel, data))
+        # 普通槽位删除仍允许（只删快捷槽，不动目录与文件）
+        status, data = self.post("/api/mobile/quick-buttons", {"buttons": []})
+        self.assertEqual(status, 200, data)
+
+        # 非法动作目标 / 冲突快捷键：400 且不改动现有配置
+        before = [c["folder"] for c in self.state.categories]
+        status, data = self.post("/api/classify",
+                                 {"id": id_a, "target": "__action:evil"})
+        self.assertEqual(status, 400, data)
+        status, data = self.post("/api/categories", {"categories": [
+            {"name": "坏", "folder": "__action:evil", "hotkey": "9"}]})
+        self.assertEqual(status, 400, data)
+        status, data = self.post("/api/categories", {"categories": [
+            {"name": "甲", "folder": "甲", "hotkey": "5"},
+            {"name": "坏", "folder": "__action:trash", "hotkey": "5"}]})
+        self.assertEqual(status, 400, data)
+        self.assertEqual([c["folder"] for c in self.state.categories], before)
+
+    def test_favorite_action_persisted_in_categories_and_mobile_quick_buttons(self):
+        """Item 112：__action:favorite 正式在后端配置/动作/快捷按钮中持久化并回显。"""
+        status, data = self.post("/api/categories", {"categories": [
+            {"name": "人物", "folder": "人物", "hotkey": "1"},
+            {"name": "删除", "folder": config_mod.ACTION_TRASH, "hotkey": "2"},
+            {"name": "不分类", "folder": config_mod.ACTION_SKIP, "hotkey": "3"},
+            {"name": "复制到收藏夹", "folder": config_mod.ACTION_FAVORITE, "hotkey": "4"},
+        ]})
+        self.assertEqual(status, 200, data)
+        self.assertEqual([c["folder"] for c in data["categories"]],
+                         ["人物", config_mod.ACTION_TRASH, config_mod.ACTION_SKIP,
+                          config_mod.ACTION_FAVORITE])
+        self.assertEqual(data["categories"][3]["hotkey"], "4")
+        self.assertIn(config_mod.ACTION_SKIP,
+                      [c["folder"] for c in data["categories"]])
+        # /api/state 回显含 __action:favorite 的完整动作槽位；categories 统计仍只算真实分类
+        status, st = self.get("/api/state")
+        self.assertEqual(status, 200)
+        by_folder = {c["folder"]: c for c in st["categories"]}
+        self.assertEqual(by_folder[config_mod.ACTION_FAVORITE]["hotkey"], "4")
+        self.assertEqual(by_folder[config_mod.ACTION_FAVORITE]["name"], "复制到收藏夹")
+        self.assertEqual(len(st["counts"]["categories"]), 1)
+        # 配置文件落盘并回读
+        on_disk = json.loads(paths.config_file(self.home).read_text(encoding="utf-8"))
+        disk_actions = {c["folder"]: c for c in on_disk.get("categories", [])
+                        if str(c.get("folder") or "").startswith("__action:")}
+        self.assertEqual(disk_actions[config_mod.ACTION_FAVORITE]["hotkey"], "4")
+        reloaded = config_mod.Config.load(paths.config_file(self.home))
+        self.assertIn(config_mod.ACTION_FAVORITE,
+                      [c["folder"] for c in reloaded.categories_for(self.lib)])
+        # /api/targets 置顶系统项 + actions 带出动作槽位
+        status, targets = self.get("/api/targets")
+        self.assertEqual(status, 200)
+        amap = {a["path"]: a for a in targets["actions"]}
+        self.assertIn(config_mod.ACTION_FAVORITE, amap)
+        self.assertTrue(amap[config_mod.ACTION_FAVORITE]["action"])
+        self.assertEqual(amap[config_mod.ACTION_FAVORITE]["hotkey"], "4")
+        tmap = {t["path"]: t for t in targets["targets"]}
+        self.assertEqual([t["path"] for t in targets["targets"][:4]],
+                         ["未分类", "收藏夹", config_mod.ACTION_TRASH, config_mod.ACTION_SKIP])
+        # 手机 5 按钮绑定 __action:favorite 持久化并回显
+        status, qb = self.post("/api/mobile/quick-buttons", {"buttons": [
+            {"key": "1", "target": "人物"},
+            {"key": "2", "target": config_mod.ACTION_FAVORITE},
+            {"key": "3", "target": ""},
+            {"key": "4", "target": ""},
+            {"key": "5", "target": ""},
+        ]})
+        self.assertEqual(status, 200, qb)
+        self.assertEqual(qb["mobile_quick_buttons"][1]["target"], config_mod.ACTION_FAVORITE)
+        self.assertEqual(qb["mobile_quick_buttons"][1]["label"], "复制到收藏夹")
+        status, st = self.get("/api/state")
+        self.assertEqual(st["mobile_quick_buttons"][1]["target"], config_mod.ACTION_FAVORITE)
+        # 快捷动作触发：/api/classify hotkey=4 把 a.jpg 复制进收藏夹，原文件保留，可 /api/undo 撤回
+        id_a = library.photo_id("a.jpg")
+        id_b = library.photo_id("b.png")
+        status, data = self.post("/api/classify", {"id": id_a, "hotkey": "4"})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data.get("action"), config_mod.ACTION_FAVORITE)
+        self.assertEqual(len(data.get("copied") or []), 1)
+        self.assertTrue((self.lib / "a.jpg").is_file())
+        self.assertTrue((self.lib / "收藏夹" / "a.jpg").is_file())
+        self.assertEqual(data["undo_depth"], 1)
+        status, undo = self.post("/api/undo")
+        self.assertEqual(status, 200, undo)
+        self.assertFalse((self.lib / "收藏夹" / "a.jpg").exists())
+        self.assertTrue((self.lib / "a.jpg").is_file())
+        # 显式 target 批量收藏：整批一条撤回记录
+        status, data = self.post("/api/classify-batch",
+                                 {"ids": [id_a, id_b], "target": config_mod.ACTION_FAVORITE})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data.get("action"), config_mod.ACTION_FAVORITE)
+        self.assertEqual(len(data.get("copied") or []), 2)
+        self.assertTrue((self.lib / "收藏夹" / "a.jpg").is_file())
+        self.assertTrue((self.lib / "收藏夹" / "b.png").is_file())
+        status, undo = self.post("/api/undo")
+        self.assertEqual(status, 200, undo)
+        self.assertFalse((self.lib / "收藏夹" / "a.jpg").exists())
+        self.assertFalse((self.lib / "收藏夹" / "b.png").exists())
 
 
 if __name__ == "__main__":

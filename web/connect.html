@@ -24,10 +24,10 @@
     <section class="connect-card" id="connect-form">
       <label for="connect-bridge">桥接服务地址</label>
       <input id="connect-bridge" type="url" inputmode="url" autocomplete="off"
-             spellcheck="false" placeholder="http://192.168.1.10:8799">
-      <label for="connect-code">配对码</label>
-      <input id="connect-code" type="text" inputmode="text" maxlength="16" autocapitalize="characters"
-             autocomplete="off" spellcheck="false" placeholder="电脑端「手机连接」显示的配对码（6-16 位字母/数字）">
+             spellcheck="false" placeholder="https://ntfy.sh/photosorter-v1">
+      <label for="connect-code">配对码（长密钥 · 可带分块连字符）</label>
+      <input id="connect-code" type="text" inputmode="text" maxlength="32"
+             autocomplete="one-time-code" spellcheck="false" placeholder="电脑端「手机连接」显示的 20 位配对码（如 ABCDE-FGHIJ-KLMNO-PQRST）">
       <button id="connect-submit" type="button" class="btn primary big">查找并直连</button>
       <p class="connect-status" id="connect-status"></p>
       <div class="connect-candidates" id="connect-candidates" aria-live="polite"></div>
@@ -35,27 +35,26 @@
 
     <section class="connect-card connect-direct">
       <h3>已经在同一个 Wi-Fi？</h3>
-      <p>如果手机已经能打开电脑上的图库服务，可以直接进入（首次会要求输入桌面顶栏「手机连接」里显示的连接密码）。</p>
+      <p>如果手机已经能打开电脑上的图库服务，可以直接进入（首次会要求输入桌面顶栏「手机连接」里显示的 6 位 PIN）。</p>
       <a class="btn primary big" id="connect-direct-link" href="./?mobile=1">直接打开图库</a>
     </section>
 
     <section class="connect-card connect-p2p hidden" id="connect-p2p-card">
       <h3>WebRTC P2P 只读连接</h3>
-      <p>局域网 / IPv6 直连不可达时，可用电脑端「手机连接」里显示的连接密码建立点对点只读通道；照片/视频只走 P2P，不经过桥接服务器，且全程只读不可修改。</p>
-      <label for="connect-pin">连接密码</label>
-      <input id="connect-pin" type="password" maxlength="64"
-             autocomplete="current-password" placeholder="4-64 位字母/数字/符号（电脑端「手机连接」里设置）">
+      <p>局域网 / IPv6 直连不可达时，可用电脑端「手机连接」里显示的 6 位 PIN 建立点对点只读通道；照片/视频只走 P2P，不经过桥接服务器，且全程只读不可修改。</p>
+      <label for="connect-pin">6 位 PIN</label>
+      <input id="connect-pin" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="6"
+             autocomplete="one-time-code" placeholder="电脑端「手机连接」显示的 6 位 PIN">
       <button id="connect-p2p-submit" type="button" class="btn primary big">通过 WebRTC 只读连接</button>
       <p class="connect-status" id="connect-p2p-status"></p>
     </section>
 
     <p class="connect-hint">
-      电脑端：用 <code>--lan</code> 启动照片筛选器，在顶栏「手机连接」查看直连地址、连接密码与配对码。<br>
+      电脑端：用 <code>--lan</code> 启动照片筛选器，在顶栏「手机连接」查看直连地址、6 位 PIN 与 20 位高熵长配对码（二维码密钥）。<br>
       局域网 IPv4 优先 → 全局 IPv6 直连；都不通时走 WebRTC P2P 只读连接（只搭桥不中转）。
     </p>
   </div>
-  <script src="public_signal.js"></script>
-<script src="p2p_client.js"></script>
+  <script src="p2p_client.js"></script>
   <script src="mobile.js"></script>
 </body>
 </html>

@@ -1,10 +1,10 @@
 /**
  *
  * 协议实现与 PC 端 udp_tunnel.py / docs/udp_tunnel_protocol.md 完全对齐：
- *   - 信令：经信标服务（自建 bridge_server.py 或公共免费信令）/bridge/signal 交换 udp_offer / udp_answer / udp_ice，及时 /bridge/signal/ack 清 client 信箱；
+ *   - 信令：经公共免费信标或自建信标 /bridge/signal 交换 udp_offer / udp_answer / udp_ice，及时 /bridge/signal/ack 清 client 信箱；
  *   - 传输：DatagramChannel IPv4 + IPv6 双栈、RFC 5389 STUN Binding 探测 srflx；
  *   - 打洞：向宿主候选地址并发 PUNCH（IPv4 srflx/public 额外 +1..+12 端口预测），首个合法 PUNCH_ACK 锁路；
- *   - 鉴权：AUTH（k_c2s 加密）验连接密码（4-64 位可见字符，兼容旧 6 位 PIN），支持宿主 AUTH_FAIL(401/429 remaining/retry_after) 回传；
+ *   - 鉴权：AUTH（k_c2s 加密）验 6 位 PIN，支持宿主 AUTH_FAIL(401/429 remaining/retry_after) 回传；
  *   - 流量：AES-256-GCM（AAD=PSU1），15s KEEPALIVE，SACK 256bit + 滑动窗口 128(64..256 自适应) + 快重传/RTO，
  *     STREAM_OPEN / DATA(≤1187B) / FIN / RST 多路复用流。
  *
@@ -92,7 +92,7 @@ public final class NativeUdpTunnel {
     static final int RST_TOO_LARGE = 5;
     static final int MAX_STREAM_QUEUE = 48;
     static final int MAX_CANDIDATES = 32;
-    static final int MAX_REQUEST_BODY = 512 * 1024;
+    static final int MAX_REQUEST_BODY = 32 * 1024 * 1024;
     static final long MAX_RESPONSE_BODY = 64L * 1024 * 1024;
     static final int PORT_PREDICT_COUNT = 12;
     static final int STUN_MAGIC = 0x2112A442;
@@ -121,7 +121,6 @@ public final class NativeUdpTunnel {
     private volatile String proxyToken = "";
     private volatile Listener listener;
     private volatile String bridgeUrl = "";
-    private volatile PublicSignalClient publicSignal;
     private volatile String code = "";
     private volatile String pin = "";
     private volatile String clientId = "";
@@ -270,11 +269,6 @@ public final class NativeUdpTunnel {
 
     private static String normalizeBridge(String raw) {
         String text = raw == null ? "" : raw.trim();
-        String low0 = text.toLowerCase(Locale.ROOT);
-        if ("public".equals(low0) || "public:".equals(low0) || "public://".equals(low0)
-                || "public-signal".equals(low0)) {
-            return "public";
-        }
         while (text.endsWith("/")) text = text.substring(0, text.length() - 1);
         if (text.isEmpty()) return "";
         if (!text.toLowerCase(Locale.ROOT).startsWith("http://")
@@ -288,7 +282,9 @@ public final class NativeUdpTunnel {
     public boolean connectAsync(String bridgeUrlText, String codeText, String pinText,
                                 String clientIdText) {
         String b = normalizeBridge(bridgeUrlText);
-        String c = codeText == null ? "" : codeText.trim().toUpperCase(Locale.ROOT);
+        // Item 112：长配对码允许分块连字符/空白输入，统一去掉分隔符并转大写
+        String c = codeText == null ? "" : codeText.trim().toUpperCase(Locale.ROOT)
+                .replace("-", "").replace("_", "").replace(" ", "");
         String p = pinText == null ? "" : pinText.trim();
         String cid = clientIdText == null ? "" : clientIdText.trim();
         if (cid.isEmpty() || !cid.matches("[\\w.-]{1,64}")) {
@@ -314,12 +310,6 @@ public final class NativeUdpTunnel {
             gen = ++generation;
             teardownLocked();
             this.bridgeUrl = b;
-            if ("public".equals(b)) {
-                PublicSignalClient psc = new PublicSignalClient(c);
-                psc.setClientId(cid);
-                psc.start();
-                this.publicSignal = psc;
-            }
             this.code = c;
             this.pin = p;
             this.clientId = cid;
@@ -365,16 +355,7 @@ public final class NativeUdpTunnel {
         notifyListener();
     }
 
-    private void stopPublicSignalLocked() {
-        PublicSignalClient old = publicSignal;
-        publicSignal = null;
-        if (old != null) {
-            try { old.stop(); } catch (Exception ignored) {}
-        }
-    }
-
     private void teardownLocked() {
-        stopPublicSignalLocked();
         channelsRunning = false;
         Session s = activeSession;
         activeSession = null;
@@ -426,7 +407,6 @@ public final class NativeUdpTunnel {
 
     private void teardownKeepingState() {
         // 关闭当前会话/套接字但保留 state 字段（用于 fail 后保留 failed/auth_failed 状态）
-        stopPublicSignalLocked();
         channelsRunning = false;
         Session s = activeSession;
         activeSession = null;
@@ -722,7 +702,7 @@ public final class NativeUdpTunnel {
                 return;
             }
             if (!session.authOk) {
-                fail(gen, STATE_FAILED, "连接密码鉴权超时", false, 0, 0, 0);
+                fail(gen, STATE_FAILED, "PIN 鉴权超时", false, 0, 0, 0);
                 return;
             }
             if (!genValid(gen)) return;
@@ -747,9 +727,9 @@ public final class NativeUdpTunnel {
 
     private static String authFailMessage(AuthFailInfo info) {
         if (info.status == 429) {
-            return "连接密码尝试过于频繁，请 " + Math.max(1, info.retryAfter) + " 秒后再试";
+            return "PIN 尝试过于频繁，请 " + Math.max(1, info.retryAfter) + " 秒后再试";
         }
-        return "连接密码不正确，还可以尝试 " + Math.max(0, info.remaining) + " 次";
+        return "PIN 不正确，还可以尝试 " + Math.max(0, info.remaining) + " 次";
     }
 
     // ------------------------------------------------------------------ UDP 套接字 / 收包
@@ -1334,6 +1314,10 @@ public final class NativeUdpTunnel {
     }
 
     static HttpResult httpJson(String method, String urlText, String body, int timeoutMs) {
+        // Item 115：免费公共 ntfy 信标（零配置、不绑私人 IP）——保持 /bridge/signal 契约不变
+        if (BeaconBridge.isBeaconUrl(urlText)) {
+            return BeaconBridge.request(method, urlText, body, timeoutMs);
+        }
         HttpURLConnection conn = null;
         try {
             URL url = new URL(urlText);
@@ -1435,15 +1419,6 @@ public final class NativeUdpTunnel {
     }
 
     private HttpResult postSignal(Object payload, int timeoutMs) {
-        if ("public".equals(bridgeUrl)) {
-            PublicSignalClient psc = publicSignal;
-            if (psc == null) {
-                return new HttpResult(503, "{\"ok\":false,\"error\":\"公共信令未启动\"}");
-            }
-            boolean ok = psc.publishClientSignal(clientId, MiniJson.stringify(payload));
-            return new HttpResult(ok ? 200 : 502,
-                    ok ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"公共信令发送失败\"}");
-        }
         Map<String, Object> envelope = new LinkedHashMap<>();
         envelope.put("code", code);
         envelope.put("from", "client");
@@ -1467,11 +1442,6 @@ public final class NativeUdpTunnel {
 
     private void ackSignals(long upTo) {
         if (upTo <= 0) return;
-        if ("public".equals(bridgeUrl)) {
-            PublicSignalClient psc = publicSignal;
-            if (psc != null) psc.ack(upTo);
-            return;
-        }
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("code", code);
         body.put("role", "client");
@@ -1481,13 +1451,6 @@ public final class NativeUdpTunnel {
     }
 
     private long syncClientMailbox(long gen) {
-        if ("public".equals(bridgeUrl)) {
-            PublicSignalClient psc = publicSignal;
-            long latest = psc == null ? 0 : psc.latestSeq();
-            if (!genValid(gen)) return 0;
-            if (latest > 0) ackSignals(latest);
-            return latest;
-        }
         HttpResult hr = httpJson("GET", signalUrl(999999999L, true), null, 2500);
         if (!genValid(gen)) return 0;
         if (hr.status == 404) return -1;
@@ -1506,14 +1469,7 @@ public final class NativeUdpTunnel {
     private SignalBatch pollSignals(long cursor, int timeoutMs) {
         SignalBatch batch = new SignalBatch();
         batch.cursor = cursor;
-        HttpResult hr;
-        if ("public".equals(bridgeUrl)) {
-            PublicSignalClient psc = publicSignal;
-            if (psc == null) return batch;
-            hr = new HttpResult(200, psc.pollJson(cursor));
-        } else {
-            hr = httpJson("GET", signalUrl(cursor, false), null, timeoutMs);
-        }
+        HttpResult hr = httpJson("GET", signalUrl(cursor, false), null, timeoutMs);
         if (hr.status == 404) {
             batch.codeInvalid = true;
             return batch;
@@ -1969,6 +1925,16 @@ public final class NativeUdpTunnel {
             throw new IOException("native_tunnel_not_connected");
         }
         return s.openRequest(method, path, headers, body);
+    }
+
+    /** 流式打开请求流：边读 InputStream 边发 STREAM_DATA 帧，避免整文件进内存（防 OOM）。 */
+    public TunnelStream openStreamFrom(String method, String path, Map<String, String> headers,
+                                       InputStream bodyIn, long contentLength) throws IOException {
+        Session s = activeSession;
+        if (!connected || !authOk || s == null || s.closed) {
+            throw new IOException("native_tunnel_not_connected");
+        }
+        return s.openRequestFrom(method, path, headers, bodyIn, contentLength);
     }
 
     private final class Session {
@@ -2798,11 +2764,20 @@ public final class NativeUdpTunnel {
 
         TunnelStream openRequest(String method, String path, Map<String, String> headers,
                                  byte[] body) throws IOException {
+            byte[] payload = body == null ? new byte[0] : body;
+            if (payload.length > MAX_REQUEST_BODY) {
+                throw new IOException("请求体超过上限 " + MAX_REQUEST_BODY + " 字节");
+            }
+            return openRequestFrom(method, path, headers,
+                    new java.io.ByteArrayInputStream(payload), payload.length);
+        }
+
+        TunnelStream openRequestFrom(String method, String path, Map<String, String> headers,
+                                     InputStream bodyIn, long contentLength) throws IOException {
             String m = method == null ? "GET" : method.trim().toUpperCase(Locale.ROOT);
             if (m.isEmpty()) m = "GET";
             if (path == null) path = "";
-            byte[] payload = body == null ? new byte[0] : body;
-            if (payload.length > MAX_REQUEST_BODY) {
+            if (contentLength < 0 || contentLength > MAX_REQUEST_BODY) {
                 throw new IOException("请求体超过上限 " + MAX_REQUEST_BODY + " 字节");
             }
             int sid;
@@ -2828,13 +2803,24 @@ public final class NativeUdpTunnel {
             try {
                 enqueueStreamFrame(sid, openFrame);
                 int offset = 0;
-                while (offset < payload.length) {
-                    int len = Math.min(TunnelCrypto.MAX_DATA_CHUNK, payload.length - offset);
-                    byte[] part = Arrays.copyOfRange(payload, offset, offset + len);
-                    enqueueStreamFrame(sid, encodeStreamData(sid, offset, part));
-                    offset += len;
+                long remaining = contentLength;
+                byte[] buf = new byte[4096];
+                while (remaining > 0) {
+                    int want = (int) Math.min(buf.length, remaining);
+                    int n = bodyIn.read(buf, 0, want);
+                    if (n < 0) throw new IOException("请求体提前结束");
+                    if (n == 0) continue;
+                    int pos = 0;
+                    while (pos < n) {
+                        int len = Math.min(TunnelCrypto.MAX_DATA_CHUNK, n - pos);
+                        byte[] part = Arrays.copyOfRange(buf, pos, pos + len);
+                        enqueueStreamFrame(sid, encodeStreamData(sid, offset, part));
+                        offset += len;
+                        pos += len;
+                        remaining -= len;
+                    }
                 }
-                enqueueStreamFrame(sid, encodeStreamFin(sid, payload.length));
+                enqueueStreamFrame(sid, encodeStreamFin(sid, offset));
             } catch (IOException e) {
                 cancelStream(sid, RST_PROTOCOL);
                 throw e;

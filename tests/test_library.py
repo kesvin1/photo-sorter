@@ -144,6 +144,99 @@ class ScanTests(Base):
                 set_windows_attrs(self.lib / name, hidden=False, system=False)
 
 
+class DiscoverTopCategoriesTests(Base):
+    """Item 109：图库根目录一级子文件夹自动发现（递归目录树的第一层入口）。"""
+
+    def test_discovers_top_level_dirs_in_stable_order_and_skips_specials(self):
+        # 故意乱序创建，验证返回顺序稳定（按名称 casefold 排序）
+        for name in ("b2", "B", "a2", "A"):
+            (self.lib / name).mkdir()
+        (self.lib / "A" / "B" / "C").mkdir(parents=True)      # 深层目录只归属顶级 A
+        (self.lib / "未分类").mkdir()
+        (self.lib / "收藏夹").mkdir()
+        (self.lib / library.DEFAULT_TRASH_DIR).mkdir()
+        (self.lib / ".hidden").mkdir()
+        (self.lib / "$RECYCLE.BIN").mkdir()
+        (self.lib / "System Volume Information").mkdir()
+        (self.lib / ("x" * 65)).mkdir()                       # 超过 64 字符，校验不通过
+        (self.lib / "plain.jpg").write_bytes(b"\x89PNG")
+        self.assertEqual(library.discover_top_categories(self.lib, library.DEFAULT_TRASH_DIR),
+                         ["A", "a2", "B", "b2"])
+
+    def test_custom_trash_dir_and_reserved_dirs_are_skipped(self):
+        (self.lib / "相册").mkdir()
+        (self.lib / "自建回收").mkdir()
+        (self.lib / "未分类").mkdir()
+        (self.lib / "收藏夹").mkdir()
+        self.assertEqual(library.discover_top_categories(self.lib, "自建回收"), ["相册"])
+
+    @unittest.skipUnless(os.name == "nt", "Windows 文件属性")
+    def test_skips_hidden_attribute_dirs(self):
+        (self.lib / "visible").mkdir()
+        hidden = self.lib / "hidden"
+        hidden.mkdir()
+        try:
+            self.assertTrue(set_windows_attrs(hidden, hidden=True), "打隐藏属性失败")
+            self.assertEqual(library.discover_top_categories(self.lib), ["visible"])
+        finally:
+            set_windows_attrs(hidden, hidden=False)
+
+    def test_skips_symlink_or_junction_dir(self):
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        (self.lib / "real").mkdir()
+        if not make_dir_link(self.lib / "link", outside):
+            self.skipTest("当前账户不能创建符号链接/junction")
+        self.assertEqual(library.discover_top_categories(self.lib), ["real"])
+
+    def test_missing_root_raises(self):
+        with self.assertRaises(library.PhotoSorterError):
+            library.discover_top_categories(self.lib / "nope")
+
+    def test_discovered_top_folder_recurses_in_targets_browse_and_unclassified(self):
+        self.photo("A/B/C/D/deep.jpg", ts(2026, 1, 4))
+        self.photo("A/top.jpg", ts(2026, 1, 3))
+        self.photo("loose.jpg", ts(2026, 1, 1))
+        names = library.discover_top_categories(self.lib)
+        self.assertEqual(names, ["A"])
+        cats = library.normalize_categories(
+            [{"name": n, "folder": n, "hotkey": "", "enabled": True} for n in names])
+        photos = library.scan(self.lib)
+        tree = library.targets_tree(self.lib, cats, photos)
+        self.assertEqual([(t["path"], t["depth"]) for t in tree["targets"]],
+                         [("A", 1), ("A/B", 2), ("A/B/C", 3), ("A/B/C/D", 4)])
+        self.assertEqual(tree["targets"][0]["count"], 2, "A 的计数包含整棵子树")
+        page = library.browse_dir(self.lib, "A/B/C", photos)
+        self.assertEqual([d["name"] for d in page["dirs"]], ["D"])
+        self.assertEqual(page["parent"], "A/B")
+        deepest = library.browse_dir(self.lib, "A/B/C/D", photos)
+        self.assertEqual([p["name"] for p in deepest["photos"]], ["deep.jpg"])
+        self.assertEqual([p.rel for p in library.unclassified_photos(photos, cats)],
+                         ["loose.jpg"], "已自动登记的 A 下照片不能再算未分类")
+
+
+    def test_ensure_system_dirs_creates_three_entities_and_discover_excludes_them(self):
+        empty = self.tmp / "sysdirs-empty"
+        empty.mkdir()
+        created = library.ensure_system_dirs(empty, library.DEFAULT_TRASH_DIR)
+        self.assertEqual(created, [library.UNCLASSIFIED_DIR, library.FAVORITES_DIR,
+                                   library.DEFAULT_TRASH_DIR])
+        for name in (library.UNCLASSIFIED_DIR, library.FAVORITES_DIR, library.DEFAULT_TRASH_DIR):
+            self.assertTrue((empty / name).is_dir(), name)
+        self.assertEqual(library.discover_top_categories(empty, library.DEFAULT_TRASH_DIR), [])
+        # 已存在目录再次确保幂等，不重复新建
+        self.assertEqual(library.ensure_system_dirs(empty, library.DEFAULT_TRASH_DIR), [])
+        # 自定义回收站名同样创建且被 discover_top_categories 排除
+        custom = self.tmp / "sysdirs-custom"
+        custom.mkdir()
+        library.ensure_system_dirs(custom, "回收站")
+        self.assertTrue((custom / library.UNCLASSIFIED_DIR).is_dir())
+        self.assertTrue((custom / library.FAVORITES_DIR).is_dir())
+        self.assertTrue((custom / "回收站").is_dir())
+        self.assertFalse((custom / library.DEFAULT_TRASH_DIR).exists())
+        self.assertEqual(library.discover_top_categories(custom, "回收站"), [])
+
+
 class TimelineTests(Base):
     def test_groups_by_local_day_and_desc(self):
         self.photo("old.jpg", ts(2026, 5, 1, 23, 59))
@@ -280,7 +373,7 @@ class CategoryValidationTests(unittest.TestCase):
 
     def test_default_no_preset_categories(self):
         cats = library.default_categories()
-        self.assertEqual(cats, [], "默认 0 个预设分类，也不再有 10 条空槽位")
+        self.assertEqual(cats, [], "用户要求 0 个预设分类，也不再有 10 条空槽位")
         self.assertEqual(library.enabled_categories(cats), [])
         self.assertTrue(library.drop_legacy_preset_slots(preset_cats())[1],
                         "旧版 9 个预设必须能被整套识别出来并清空")
@@ -302,7 +395,7 @@ class CategoryValidationTests(unittest.TestCase):
         self.assertEqual(library.enabled_categories(cats)[0]["name"], "甲")
 
     def test_normalize_allows_explicit_empty_hotkey(self):
-        """显式 hotkey="" 表示「这个图库不绑快捷键」，允许多个并存、绝不自动补键。"""
+        """Item 65：显式 hotkey="" 表示「这个图库不绑快捷键」，允许多个并存、绝不自动补键。"""
         cats = library.normalize_categories([
             {"name": "人物", "folder": "人物", "hotkey": ""},
             {"name": "风景", "folder": "风景", "hotkey": ""},
@@ -715,9 +808,8 @@ class FeedTests(Base):
     def test_default_library_is_configurable_and_safe(self):
         import paths
         old = os.environ.get("PHOTO_SORTER_DEFAULT_LIBRARY")
-        old_profile = os.environ.get("USERPROFILE")
         try:
-            target = self.tmp / "default-library"
+            target = self.tmp / "图库"
             os.environ["PHOTO_SORTER_DEFAULT_LIBRARY"] = str(target)
             self.assertEqual(paths.default_library(), target.resolve())
             made = paths.ensure_default_library()
@@ -728,24 +820,11 @@ class FeedTests(Base):
             bad.write_text("x", encoding="utf-8")
             with self.assertRaises(NotADirectoryError):
                 paths.ensure_default_library(bad)
-
-            # 没有环境变量时只返回 ~/Pictures/PhotoSorter 建议路径，不创建目录
-            os.environ.pop("PHOTO_SORTER_DEFAULT_LIBRARY", None)
-            fake_home = self.tmp / "fake-home"
-            fake_home.mkdir()
-            os.environ["USERPROFILE"] = str(fake_home)
-            suggested = paths.default_library()
-            self.assertEqual(suggested, fake_home / "Pictures" / "PhotoSorter")
-            self.assertFalse(suggested.exists(), "默认建议路径绝不能自动创建")
         finally:
             if old is None:
                 os.environ.pop("PHOTO_SORTER_DEFAULT_LIBRARY", None)
             else:
                 os.environ["PHOTO_SORTER_DEFAULT_LIBRARY"] = old
-            if old_profile is None:
-                os.environ.pop("USERPROFILE", None)
-            else:
-                os.environ["USERPROFILE"] = old_profile
 
     def test_ingest_preserves_format_mtime_and_renames_collision(self):
         src = self.real_photo("src/a.PNG", ts(2026, 5, 1), root=self.tmp)
@@ -875,7 +954,7 @@ class CopyTests(Base):
 
 
 class CopyIdentityTests(Base):
-    """复制落盘指纹 + 撤回身份校验（单文件 / 目录清单）。"""
+    """Item 74 P1-1：复制落盘指纹 + 撤回身份校验（单文件 / 目录清单）。"""
 
     def test_copy_returns_fingerprint_and_verify_detects_changes(self):
         self.photo("a.jpg", ts(2026, 1, 1), size=32)
@@ -1295,8 +1374,7 @@ class TrashTests(Base):
     def test_index_keeps_original_absolute_path(self):
         src = self.photo("sub/a.jpg", self.base)
         item = self.trash.add(src)
-        # 统一 canonical 化，避免 Windows 8.3 短路径（如 RUNNER~1）与长路径比较误报
-        self.assertEqual(Path(item["original_path"]).resolve(), src.resolve())
+        self.assertEqual(Path(item["original_path"]), src.resolve())
 
     def test_restore_back_to_original_path(self):
         src = self.photo("sub/a.jpg", self.base)
@@ -1447,8 +1525,7 @@ class TrashTests(Base):
         self.assertEqual(changed, 1)
         again = self.trash.find(item["id"])
         self.assertEqual(again["original_rel"], "人像/a.jpg")
-        self.assertEqual(Path(again["original_path"]).resolve(),
-                         (self.lib / "人像" / "a.jpg").resolve())
+        self.assertEqual(Path(again["original_path"]), self.lib / "人像" / "a.jpg")
         result = self.trash.restore(item["id"])
         self.assertEqual(result["restored_rel"], "人像/a.jpg")
         self.assertTrue((self.lib / "人像" / "a.jpg").exists())
@@ -1463,8 +1540,7 @@ class TrashTests(Base):
         self.assertEqual(changed, 2)
         self.assertEqual(self.trash.find(it_a["id"])["original_rel"], "a.jpg")
         self.assertEqual(self.trash.find(it_b["id"])["original_rel"], "sub/b.jpg")
-        self.assertEqual(Path(self.trash.find(it_a["id"])["original_path"]).resolve(),
-                         (self.lib / "a.jpg").resolve())
+        self.assertEqual(Path(self.trash.find(it_a["id"])["original_path"]), self.lib / "a.jpg")
         result = self.trash.restore(it_a["id"])
         self.assertEqual(result["restored_rel"], "a.jpg")
         self.assertTrue((self.lib / "a.jpg").exists())
@@ -1533,7 +1609,7 @@ class TrashTests(Base):
 
     @unittest.skipUnless(os.name == "nt", "Windows 文件属性")
     def test_hidden_trash_dir_allows_load_add_restore_and_count(self):
-        """真实图库的 .photo-sorter-trash 与 files/ 带正常 Hidden：必须能正常用。"""
+        """真实图库下 .photo-sorter-trash 与 files/ 带正常 Hidden：必须能正常用。"""
         self.trash.ensure()
         try:
             self.assertTrue(set_windows_attrs(self.trash.path, hidden=True))
@@ -1740,7 +1816,7 @@ class LibraryCountsTests(Base):
 
 
 class VideoLibraryTests(Base):
-    """视频格式与统一媒体模型（扫描/投喂/移动/复制/收藏/回收站/撤回）。"""
+    """Item 68：视频格式与统一媒体模型（扫描/投喂/移动/复制/收藏/回收站/撤回）。"""
 
     def video(self, rel, when=None, data=b"VIDEO-DATA-0123456789", root=None):
         p = Path(root or self.lib) / Path(*str(rel).split("/"))

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-r"""PC 端后台 .webp 缩略图温和预热测试。
+r"""PC 端后台 .webp 缩略图温和预热测试（Item 90 Part 2）。
 
 """
 from __future__ import annotations
@@ -106,9 +106,7 @@ class ThumbWarmerTests(unittest.TestCase):
         self.assertEqual(status["failed"], 0)
         self.assertEqual(status["widths"], [256])
         for name in ("a.jpg", "b.png"):
-            # AppState.open_library 会把 root resolve() 成长路径（Windows 8.3 短路径如 RUNNER~1 会被展开），
-            # 这里同步 resolve，确保缓存 SHA1 与 warmer 使用的 self.state.root / name 完全一致。
-            src = (self.lib / name).resolve()
+            src = self.lib / name
             cache = server.thumb_cache_path(self.state, src, 256)
             self.assertTrue(cache.is_file(), "缺少缓存：%s" % cache)
             raw = cache.read_bytes()
@@ -130,7 +128,7 @@ class ThumbWarmerTests(unittest.TestCase):
         time.sleep(0.25)
         self.assertEqual(warmer.status()["generated"], 0)
         for name in ("a.jpg", "b.png"):
-            cache = server.thumb_cache_path(self.state, (self.lib / name).resolve(), 256)
+            cache = server.thumb_cache_path(self.state, self.lib / name, 256)
             self.assertFalse(cache.exists(), "页面刚活动过，不应开始预热")
         self.assertGreater(warmer.status()["idle_waits"], 0)
         # 页面闲置超过阈值后才开始温和生成

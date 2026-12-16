@@ -1,15 +1,14 @@
 # -*- coding: utf-8 -*-
 """照片筛选器 · 本地 HTTP 服务（静态页 + JSON API + 流式原图 + 缩略图缓存）。
 
-由 client_app.py 作为子进程拉起并托管生命周期；冻结包通过 `--serve` 自调用。
 
 安全边界（每一轮验收都要复测）：
   - **默认只绑 127.0.0.1**（make_server 里硬校验，不监听 0.0.0.0）；显式 `--lan` /
-    `PHOTO_SORTER_LAN=1` 时才由 lan_access 开启双栈 + 连接密码鉴权（远端 /api/* 与 /bridge/* 需 Token）。
+    `PHOTO_SORTER_LAN=1` 时才由 lan_access 开启双栈 + 6 位 PIN 鉴权（远端 /api/* 需 Token）。
   - 静态资源：unquote 后 resolve()，必须仍在 web/ 内，否则 403（含 `..%2f` 变体）。
   - 图片 id：只在图库根内解析，盘符 / UNC / `..` / NTFS 数据流 / 非图片扩展名一律拒绝。
   - 写操作（POST）：必须带 `X-PhotoSorter: 1`，且 Origin（若有）必须同源，
-    防别的网页用表单/脚本偷偷指挥本地服务删照片（/api/lan/auth 用连接密码 + 限流保护）。
+    防别的网页用表单/脚本偷偷指挥本地服务删照片（/api/lan/auth 用 PIN + 限流保护）。
   - 请求体上限 2 MB；非 GET/HEAD/POST 一律 404。
 """
 from __future__ import annotations
@@ -17,9 +16,9 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
-import hmac
 import ipaddress
 import json
+import math
 import mimetypes
 import os
 import re
@@ -27,6 +26,8 @@ import secrets
 import shutil
 import socket
 import struct
+import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -36,12 +37,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from xml.sax.saxutils import escape as xml_escape
 
+import autostart as autostart_mod
 import config as config_mod
 import lan_access
 import library
 import p2p_host
-import public_signal
 import paths
+import public_beacon
 import thumb_warmer
 
 try:                                            # 有 Pillow 就生成真缩略图
@@ -54,12 +56,27 @@ except Exception:                               # noqa: BLE001
 HOST = "127.0.0.1"
 MAX_BODY = 2 * 1024 * 1024
 MAX_UPLOAD = 256 * 1024 * 1024          # 拖拽投喂单个文件上限（浏览器上传走原始字节）
+MAX_BACKUP_UPLOAD = 512 * 1024 * 1024   # 手机备份单文件上限（流式写临时文件，不整包进内存）
+MAX_BACKUP_JSON_UPLOAD = 32 * 1024 * 1024  # JSON base64 兼容上传体上限（给 WebView 前端旧路径用，防大包 OOM）
+MAX_BACKUP_CHECK_ITEMS = 5000           # /api/backup/check 单次最多查询条数
+MULTIPART_FIELD_LIMIT = 64 * 1024       # multipart 普通表单字段单值上限
+REJECT_DRAIN_LIMIT = 256 * 1024         # 401/403 早拒关连接前最多排空 256KB 小请求体（防 Windows RST 10053）
 def static_dir() -> Path:
     """静态资源目录：冻结运行时优先 PyInstaller 的 sys._MEIPASS/web。"""
     return paths.resource_root() / "web"
 
 
 STATIC_DIR = static_dir()
+
+# Item 108：手机版 APK 本地缓存 / 局域网直传（国内免梯子下载）
+APK_FILENAME = "PhotoSorter-mobile.apk"
+APK_GITHUB_URL = "https://github.com/kesvin1/photo-sorter/releases/latest"
+APK_RELEASE_DOWNLOAD_URL = APK_GITHUB_URL + "/download/" + APK_FILENAME
+APK_DOWNLOAD_PATH = "/api/apk/download"
+APK_MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024
+APK_MAX_REDIRECTS = 5
+APK_FETCH_TIMEOUT = 30.0
+_APK_FETCH_LOCK = threading.Lock()
 
 _mimetypes = mimetypes
 _mimetypes.add_type("application/javascript", ".js")
@@ -142,6 +159,14 @@ class ApiError(library.PhotoSorterError):
         self.extra = dict(extra or {})
 
 
+class _UploadTooLarge(Exception):
+    """multipart 文件字段超过 MAX_BACKUP_UPLOAD。"""
+
+
+class _MultipartError(ValueError):
+    """multipart/form-data 结构非法。"""
+
+
 def _usage_summary(usage: dict) -> str:
     """把 category_usage() 的计数写成一句给人看的提示（照片 / 其它文件 / 子文件夹）。"""
     bits = []
@@ -154,13 +179,316 @@ def _usage_summary(usage: dict) -> str:
     return "、".join(bits) or "0 个文件"
 
 
+# --------------------------------------------------------------------------- 手机版 APK 本地缓存 / 局域网直传（Item 108）
+class ApkFetchError(Exception):
+    """从 GitHub Release 下载 APK 失败（带 HTTP 状态码与中文提示）。"""
+
+    def __init__(self, message, status=502):
+        super().__init__(message)
+        self.status = int(status)
+
+
+def _resource_root() -> Path:
+    """绿色打包资源根目录：优先 paths.resource_root()（PyInstaller _MEIPASS），旧分支回退项目根。"""
+    fn = getattr(paths, "resource_root", None)
+    if callable(fn):
+        try:
+            return Path(fn())
+        except Exception:                                       # noqa: BLE001
+            pass
+    return Path(paths.PROJECT_ROOT)
+
+
+def apk_search_paths(app_home=None) -> list[Path]:
+    """本地 APK 查找顺序：app_home 缓存 → 资源根（绿色包）→ android/dist 源码构建产物。"""
+    home = Path(app_home) if app_home is not None else paths.app_home()
+    return [
+        home / APK_FILENAME,
+        _resource_root() / APK_FILENAME,
+        Path(paths.PROJECT_ROOT) / "android" / "dist" / APK_FILENAME,
+    ]
+
+
+def find_mobile_apk(app_home=None, *, resource_root=None, source_root=None) -> Path | None:
+    """按优先级返回第一个存在且非空的 PhotoSorter-mobile.apk。"""
+    home = Path(app_home) if app_home is not None else paths.app_home()
+    res_root = Path(resource_root) if resource_root is not None else _resource_root()
+    src_dir = (Path(source_root) if source_root is not None
+               else Path(paths.PROJECT_ROOT) / "android" / "dist")
+    for candidate in (home / APK_FILENAME, res_root / APK_FILENAME, src_dir / APK_FILENAME):
+        try:
+            if candidate.is_file() and candidate.stat().st_size > 0:
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+def _file_sha256(path) -> str:
+    hasher = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(256 * 1024)
+            if not chunk:
+                break
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def apk_lan_download_urls(lan, port=None) -> list[str]:
+    """--lan 模式下按候选优先级生成局域网 APK 下载 URL（局域网 IPv4 优先）。"""
+    if lan is None or not getattr(lan, "enabled", False):
+        return []
+    fallback_port = int(port or getattr(lan, "port", 0) or 0)
+    urls = []
+    for item in list(getattr(lan, "addresses", None) or []):
+        if not isinstance(item, dict):
+            continue
+        host = str(item.get("host") or "").strip()
+        if not host:
+            continue
+        item_port = int(item.get("port") or fallback_port or 0)
+        base = lan_access.format_direct_url(host, item_port)
+        url = base.rstrip("/") + APK_DOWNLOAD_PATH
+        if url not in urls:
+            urls.append(url)
+    return urls
+
+
+def cleanup_tmp_backup_dir(app_home) -> int:
+    """服务启动时清掉遗留的 tmp-backup 上传临时文件（上次崩溃/强杀残留）。"""
+    tmp_dir = Path(app_home) / "tmp-backup"
+    if not tmp_dir.is_dir():
+        return 0
+    try:
+        entries = list(tmp_dir.iterdir())
+    except OSError:
+        return 0
+    removed = 0
+    for entry in entries:
+        try:
+            if entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry, ignore_errors=True)
+            else:
+                entry.unlink()
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
+def sanitize_error_text(message) -> str:
+    """对外错误脱敏：坏图 400 绝不透传 Pillow 异常里的本机绝对路径。"""
+    text = str(message)
+    if "图片损坏或无法解码" in text:
+        return "图片损坏或无法解码（请确认文件完整且为受支持的图片格式）"
+    return text
+
+
+def _is_public_ip(ip) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return bool(ip.is_global and not (
+        ip.is_private or ip.is_loopback or ip.is_link_local
+        or ip.is_reserved or ip.is_multicast or ip.is_unspecified))
+
+
+def _validate_apk_redirect_url(url, resolver=None) -> None:
+    """校验下载重定向目标：只许 https 公网地址，禁止内网 / 回环 / link-local。"""
+    text = str(url or "").strip()
+    parsed = urllib.parse.urlsplit(text)
+    if parsed.scheme.lower() != "https":
+        raise ApkFetchError("下载重定向地址不是 https，已拒绝：%s" % text)
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise ApkFetchError("下载重定向地址缺少主机名，已拒绝")
+    if host == "localhost" or host.endswith((
+            ".local", ".localhost", ".internal", ".lan", ".home", ".corp")):
+        raise ApkFetchError("下载被重定向到内网/本机地址，已拒绝：%s" % host)
+    try:
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        literal = None
+    if literal is not None:
+        if not _is_public_ip(literal):
+            raise ApkFetchError("下载被重定向到内网/link-local 地址，已拒绝：%s" % host)
+        return
+    if "." not in host:
+        raise ApkFetchError("下载重定向主机名不受信任，已拒绝：%s" % host)
+    resolve = resolver or socket.getaddrinfo
+    try:
+        infos = resolve(host, parsed.port or 443, type=socket.SOCK_STREAM)
+    except Exception as exc:                                    # noqa: BLE001
+        raise ApkFetchError("无法解析下载主机名 %s，已拒绝该重定向" % host) from exc
+    if not infos:
+        raise ApkFetchError("下载主机名 %s 解析为空，已拒绝该重定向" % host)
+    for info in infos:
+        addr = str(info[4][0])
+        if "%" in addr:
+            addr = addr.split("%", 1)[0]
+        try:
+            ip = ipaddress.ip_address(addr)
+        except ValueError:
+            raise ApkFetchError("下载重定向地址解析异常，已拒绝：%s" % host)
+        if not _is_public_ip(ip):
+            raise ApkFetchError("下载被重定向到内网/link-local 地址，已拒绝：%s -> %s"
+                                % (host, addr))
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """不自动跟随跳转：由 fetch_mobile_apk 逐跳校验 Location 后再决定是否继续。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _apk_download_opener():
+    # 不传 ProxyHandler({})：沿用系统代理（Windows 注册表/环境变量），国内网络可经本机代理访问 GitHub
+    return urllib.request.build_opener(_NoRedirectHandler())
+
+
+def fetch_mobile_apk(app_home, *, opener=None, source_url=None, max_bytes=None,
+                     timeout=APK_FETCH_TIMEOUT, resolver=None) -> dict:
+    """从 GitHub Release 下载最新 APK 到 app_home 缓存：校验跳转/大小/PK 头后原子替换。"""
+    home = Path(app_home)
+    limit = int(max_bytes if max_bytes is not None else APK_MAX_DOWNLOAD_BYTES)
+    url = str(source_url or APK_RELEASE_DOWNLOAD_URL)
+    opener_obj = opener if opener is not None else _apk_download_opener()
+    tmp_path = None
+    try:
+        home.mkdir(parents=True, exist_ok=True)
+        tmp_path = home / (".%s.%s.download" % (APK_FILENAME, secrets.token_hex(6)))
+        hasher = hashlib.sha256()
+        size = 0
+        with open(tmp_path, "wb") as out:
+            current = url
+            redirects = 0
+            while True:
+                req = urllib.request.Request(current, headers={
+                    "User-Agent": "PhotoSorter/%s" % paths.APP_VERSION,
+                    "Accept": "application/octet-stream, */*",
+                    "Cache-Control": "no-store",
+                })
+                try:
+                    resp = opener_obj.open(req, timeout=timeout)
+                except urllib.error.HTTPError as exc:
+                    code = int(getattr(exc, "code", 0) or 0)
+                    loc = ""
+                    try:
+                        loc = exc.headers.get("Location") if exc.headers else ""
+                    except Exception:                           # noqa: BLE001
+                        loc = ""
+                    try:
+                        exc.close()
+                    except Exception:                           # noqa: BLE001
+                        pass
+                    if code in (301, 302, 303, 307, 308) and loc:
+                        if redirects >= APK_MAX_REDIRECTS:
+                            raise ApkFetchError("下载跳转次数过多，已中止")
+                        next_url = urllib.parse.urljoin(current, str(loc))
+                        _validate_apk_redirect_url(next_url, resolver=resolver)
+                        current = next_url
+                        redirects += 1
+                        continue
+                    if code == 404:
+                        raise ApkFetchError(
+                            "官方 Release 暂未提供 %s（HTTP 404），请稍后重试或检查 GitHub Release"
+                            % APK_FILENAME)
+                    raise ApkFetchError("从 GitHub 下载安装包失败（HTTP %s）" % code)
+                except ApkFetchError:
+                    raise
+                except urllib.error.URLError as exc:
+                    raise ApkFetchError(
+                        "无法连接 GitHub 下载安装包，请检查网络或代理后重试：%s"
+                        % (exc.reason or exc))
+                except (TimeoutError, socket.timeout):
+                    raise ApkFetchError("从 GitHub 下载安装包超时，请检查网络后重试")
+                except Exception as exc:                        # noqa: BLE001
+                    raise ApkFetchError("从 GitHub 下载安装包失败：%s: %s"
+                                        % (type(exc).__name__, exc))
+                try:
+                    with resp:
+                        status = int(getattr(resp, "status", 0)
+                                     or getattr(resp, "code", 0) or 200)
+                        if status != 200:
+                            raise ApkFetchError("从 GitHub 下载安装包失败（HTTP %s）" % status)
+                        headers = getattr(resp, "headers", None)
+                        clen = ""
+                        try:
+                            clen = headers.get("Content-Length") if headers else ""
+                        except Exception:                       # noqa: BLE001
+                            clen = ""
+                        if clen:
+                            try:
+                                if int(str(clen).strip()) > limit:
+                                    raise ApkFetchError(
+                                        "安装包超过 %d MB 上限，已中止"
+                                        % (limit // 1024 // 1024), 413)
+                            except ValueError:
+                                pass
+                        while True:
+                            chunk = resp.read(64 * 1024)
+                            if not chunk:
+                                break
+                            size += len(chunk)
+                            if size > limit:
+                                raise ApkFetchError(
+                                    "安装包超过 %d MB 上限，已中止"
+                                    % (limit // 1024 // 1024), 413)
+                            hasher.update(chunk)
+                            out.write(chunk)
+                except ApkFetchError:
+                    raise
+                except (TimeoutError, socket.timeout):
+                    raise ApkFetchError("从 GitHub 下载安装包超时，请检查网络后重试")
+                except urllib.error.URLError as exc:
+                    raise ApkFetchError(
+                        "无法连接 GitHub 下载安装包，请检查网络或代理后重试：%s"
+                        % (exc.reason or exc))
+                except Exception as exc:                        # noqa: BLE001
+                    raise ApkFetchError("从 GitHub 下载安装包中断：%s: %s"
+                                        % (type(exc).__name__, exc))
+                break
+        if size <= 0:
+            raise ApkFetchError("下载到的安装包为空，已丢弃")
+        with open(tmp_path, "rb") as fh:
+            head = fh.read(4)
+        if head[:2] != b"PK":
+            raise ApkFetchError("下载到的文件不是有效的 APK/ZIP 安装包（缺少 PK 文件头），已丢弃")
+        sha = hasher.hexdigest()
+        os.replace(str(tmp_path), str(home / APK_FILENAME))
+        tmp_path = None
+        return {"ok": True, "size": int(size), "sha256": sha, "url": APK_DOWNLOAD_PATH}
+    finally:
+        if tmp_path is not None:
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def reveal_in_explorer(path) -> None:
+    """在系统文件管理器中打开并高亮选中指定文件（Windows 用 explorer.exe /select）。"""
+    p = Path(path)
+    if os.name == "nt":
+        subprocess.Popen(["explorer.exe", "/select,", str(p)], close_fds=True)
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", "-R", str(p)], close_fds=True)
+    else:
+        subprocess.Popen(["xdg-open", str(p.parent)], close_fds=True)
+
+
 # --------------------------------------------------------------------------- 状态
 class AppState:
     """服务进程里的全部可变状态（配置、扫描缓存、撤回栈、心跳）。"""
 
-    def __init__(self, config_path, app_home, log=None, load_last=True):
+    def __init__(self, config_path, app_home, log=None, load_last=True,
+                 startup_manager=None):
         self.app_home = Path(app_home)
         self.config = config_mod.Config.load(config_path)
+        # 开机自启管理器：测试可注入内存版；默认真实读写 HKCU Run
+        self.startup_manager = startup_manager or autostart_mod.WindowsStartup()
         self.lock = threading.RLock()
         self.thumb_lock = threading.Lock()
         self.pick_lock = threading.Lock()
@@ -192,7 +520,7 @@ class AppState:
             else:
                 # 只有在显式设置了 PHOTO_SORTER_DEFAULT_LIBRARY 时才自动打开/创建它
                 # （测试隔离或部署显式指定）。普通首次启动没有上次图库：绝不自动
-                # 创建任何目录（包括 C 盘根目录），停留在引导页让用户自选图库。
+                # 创建任何目录，停留在引导页让用户自选图库。
                 env_default = (os.environ.get("PHOTO_SORTER_DEFAULT_LIBRARY") or "").strip()
                 if env_default:
                     try:
@@ -257,6 +585,50 @@ class AppState:
             return {"error": str(e), "removed": [], "missing": [], "kept": 0}
 
     # ------------------------------------------------------------ 图库
+    def _sync_categories_from_disk(self, root=None) -> list[dict]:
+        """把图库根下真实存在但尚未登记的一级文件夹自动补登记为一级分类并落盘。
+
+        保留已有分类的顺序、快捷键、启用状态和 `__action:*` 动作槽位；绝不移动任何文件。
+        只追加、不删除：目录被外部改名后旧分类槽保留，新目录按稳定顺序追加到末尾。
+        无子文件夹的图库保持原样（全新空图库仍是 0 个分类，不恢复旧版 9 个预设）。
+        """
+        root = root if root is not None else self.root
+        if root is None:
+            return self.categories
+        discovered = library.discover_top_categories(root, self.config.trash_dir_name)
+        known = {
+            str(c.get("folder") or "").casefold()
+            for c in (self.categories or [])
+            if c.get("folder")
+            and not config_mod.is_action_target(c.get("folder"))
+            and library.is_top_folder(c.get("folder"))
+        }
+        cats = [dict(c) for c in (self.categories or [])]
+        added: list[str] = []
+        for name in discovered:
+            low = name.casefold()
+            if low in known:
+                continue
+            cats.append({"hotkey": "", "name": name, "folder": name, "enabled": True})
+            known.add(low)
+            added.append(name)
+        if added:
+            self.categories = self.config.set_categories(root, cats)
+            self.log("自动同步图库文件夹为一级分类：%s" % "、".join(added))
+        return self.categories
+
+    def _ensure_system_dirs(self, root) -> None:
+        """打开/切换或重扫图库后立即确保 未分类 / 收藏夹 / 当前回收站 实体文件夹存在。"""
+        if root is None:
+            return
+        try:
+            created = library.ensure_system_dirs(root, self.config.trash_dir_name)
+        except Exception as e:                              # noqa: BLE001
+            self.warn("初始化图库系统文件夹失败：%s" % e)
+            return
+        if created:
+            self.log("初始化图库系统文件夹：%s" % "、".join(created))
+
     def open_library(self, raw_path, persist: bool = True) -> dict:
         text = str(raw_path or "").strip().strip('"')
         if not text:
@@ -269,6 +641,7 @@ class AppState:
         if not root.is_dir():
             raise ApiError("图库目录不存在或不是文件夹：%s" % root, 409)
         with self.lock:
+            self._ensure_system_dirs(root)
             photos = library.scan(root, self.config.trash_dir_name)
             self.root = root
             self.categories = self.config.categories_for(root)
@@ -280,6 +653,7 @@ class AppState:
                 self.config.set_last_library(root, persist=True)
             else:
                 self.config.data["last_library"] = str(root)
+            self._sync_categories_from_disk(root)
             self.log("打开图库：%s（%d 张照片）" % (root, len(photos)))
             # 只检查、只标记，绝不在这里删照片：到期清理必须由用户在回收站确认。
             try:
@@ -292,7 +666,9 @@ class AppState:
 
     def _rescan(self) -> int:
         root = self.require_root()
+        self._ensure_system_dirs(root)
         self.photos = library.scan(root, self.config.trash_dir_name)
+        self._sync_categories_from_disk(root)
         self.scanned_at = time.time()
         self.scan_error = ""
         return len(self.photos)
@@ -328,8 +704,99 @@ class AppState:
         self.photos.sort(key=lambda ph: (-ph.mtime, ph.rel))
 
     # ------------------------------------------------------------ 视图
+    def _cover_for_folder(self, folder, covers=None) -> dict | None:
+        """计算某个图库（含子图库）的封面：人工指定优先；失效/缺失自动回退最新一张（mtime 倒序）。"""
+        folder_text = str(folder or "").strip().replace("\\", "/").strip("/")
+        if not folder_text:
+            return None
+        candidates = [p for p in self.photos if library.photo_in_folder(p.rel, folder_text)]
+        if not candidates:
+            return None
+        if covers is None:
+            covers = self.config.category_covers_for(self.root) if self.root else {}
+        manual_rel = ""
+        for key, value in (covers or {}).items():
+            if str(key or "").strip().replace("\\", "/").strip("/").casefold() == folder_text.casefold():
+                manual_rel = str(value or "").strip().replace("\\", "/")
+                break
+        if manual_rel:
+            for photo in candidates:
+                if photo.rel.casefold() == manual_rel.casefold():
+                    return {**photo.to_dict(), "manual": True, "source": "manual"}
+        latest = min(candidates, key=lambda ph: (-ph.mtime, ph.rel))
+        return {**latest.to_dict(), "manual": False, "source": "latest"}
+
+    def set_category_cover(self, folder="", photo_id="", rel="", category="") -> dict:
+        """设置图库/分类卡片的封面照片（持久化；照片必须在目标一级图库内，否则报错）。"""
+        with self.lock:
+            root = self.require_root()
+            photo_ref = str(photo_id or "").strip()
+            rel_text = str(rel or "").strip().replace("\\", "/")
+            if not rel_text and photo_ref and ("/" in photo_ref or "\\" in photo_ref):
+                rel_text = photo_ref.replace("\\", "/")
+                photo_ref = ""
+            target = str(folder or category or "").strip().replace("\\", "/").strip("/")
+            if photo_ref:
+                try:
+                    src = library.decode_photo_id(photo_ref, root)
+                except (library.InvalidPathError, library.PhotoSorterError) as exc:
+                    raise ApiError("封面照片无效：%s" % exc, 400)
+                photo_rel = library.rel_posix(src, root)
+            elif rel_text:
+                # 兼容只给文件名（相对当前分类目录）的调用
+                candidates_rel = [rel_text]
+                if target and "/" not in rel_text:
+                    candidates_rel.insert(0, target + "/" + rel_text)
+                src = None
+                last_err = None
+                for cand in candidates_rel:
+                    try:
+                        src = library.resolve_rel(root, cand)
+                        photo_rel = library.rel_posix(src, root)
+                        break
+                    except (library.InvalidPathError, library.PhotoSorterError) as exc:
+                        last_err = exc
+                if src is None:
+                    raise ApiError("封面照片无效：%s" % (last_err or rel_text), 400)
+            else:
+                raise ApiError("缺少封面照片", 400)
+            trash_name = str(self.config.trash_dir_name or library.DEFAULT_TRASH_DIR)
+            top_from_photo = library.top_folder_of(photo_rel)
+            if top_from_photo.casefold() == trash_name.casefold():
+                raise ApiError("回收站里的照片不能设为封面", 400)
+            requested = target or top_from_photo
+            top_name = library.top_folder_of(requested)
+            regular_tops = [
+                c for c in self.categories
+                if not config_mod.is_action_target(c.get("folder"))
+                and library.is_top_folder(c.get("folder"))
+                and str(c.get("folder") or "").strip().strip("/").casefold()
+                    not in (library.FAVORITES_DIR.casefold(), library.UNCLASSIFIED_DIR.casefold())
+            ]
+            match = next((c for c in regular_tops
+                          if str(c.get("folder") or "").casefold() == top_name.casefold()), None)
+            if match is None:
+                raise ApiError("没有这个图库分类：%s" % requested, 404)
+            folder_final = str(match.get("folder") or top_name)
+            photo = next((p for p in self.photos if p.rel.casefold() == photo_rel.casefold()), None)
+            if photo is None:
+                raise ApiError("封面照片不在当前图库中：%s" % photo_rel, 404)
+            if not library.photo_in_folder(photo.rel, folder_final):
+                raise ApiError("这张照片不在图库「%s」内，不能设为它的封面" % folder_final, 400)
+            self.config.set_category_cover(root, folder_final, photo.rel)
+            cover = self._cover_for_folder(folder_final)
+            return {"category": folder_final, "folder": folder_final,
+                    "photo": photo.rel, "cover": cover}
+
     def counts(self) -> dict:
-        return library.library_counts(self.photos, self.categories, self._safe_trash_count())
+        # 内置动作快捷键（__action:trash / __action:favorite）不是分类目录，不计入分类统计
+        regular = [c for c in self.categories
+                   if not config_mod.is_action_target(c.get("folder"))]
+        counts = library.library_counts(self.photos, regular, self._safe_trash_count())
+        covers = self.config.category_covers_for(self.root) if self.root else {}
+        for entry in counts.get("categories") or []:
+            entry["cover"] = self._cover_for_folder(entry.get("folder") or "", covers)
+        return counts
 
     def state_payload(self) -> dict:
         with self.lock:
@@ -350,10 +817,13 @@ class AppState:
                 "root": str(self.root) if self.root else "",
                 "library_exists": bool(self.root and self.root.is_dir()),
                 "counts": counts,
+                # 完整分类配置（含 __action:trash / __action:favorite 动作槽位）：前端设置页与
+                # 分拣页靠这里读回动作快捷键绑定；counts.categories 仍只统计真实分类目录。
+                "categories": [dict(c) for c in self.categories],
                 "media_counts": media_counts,
                 "default_library": str(paths.default_library()),
-                "last_categories_count": len(self.config.last_categories()),
                 "settings": self.config.settings(),
+                "mobile_quick_buttons": self.config.mobile_quick_buttons,
                 "paths": {
                     "config": str(self.config.path),
                     "logs": str(paths.log_dir(self.app_home)),
@@ -362,6 +832,8 @@ class AppState:
                 },
                 "undo_depth": self.undo.depth(),
                 "trash_expired": self._trash_expired(),
+                "classify_resume": self.classify_resume(),
+                "startup": self.startup_status(),
                 "page_last_ping": self.page_ping,
                 "thumbnails": PIL_AVAILABLE,
                 "video_thumbnails": bool(PIL_AVAILABLE and os.name == "nt"),
@@ -371,6 +843,58 @@ class AppState:
                 "started_at": self.started_at,
                 "now": time.time(),
             }
+
+    # ------------------------------------------------------------ 分类断点 / 启动项
+    def classify_resume(self) -> dict:
+        """当前图库上次分类断点：{"rel": ..., "id": ...}，没有则空字典。"""
+        with self.lock:
+            if self.root is None:
+                return {}
+            try:
+                bp = self.config.get_breakpoint(self.root)
+            except Exception:                                   # noqa: BLE001
+                return {}
+            rel = str(bp.get("rel") or "").strip()
+            if not rel:
+                return {}
+            return {"rel": rel, "id": library.photo_id(rel)}
+
+    def set_classify_progress(self, payload) -> dict:
+        """记录/重置当前图库的分类断点（POST /api/classify/progress）。"""
+        if not isinstance(payload, dict):
+            raise ApiError("请求体必须是 JSON 对象")
+        with self.lock:
+            root = self.require_root()
+            if payload.get("reset") is True or str(payload.get("action") or "") == "reset":
+                self.config.clear_breakpoint(root)
+                return {"classify_resume": {}, "reset": True}
+            token = str(payload.get("id") or "").strip()
+            rel = str(payload.get("rel") or "").strip().replace("\\", "/")
+            if token and not rel:
+                try:
+                    src = library.decode_photo_id(token, root)
+                    rel = library.rel_posix(src, root)
+                except Exception as e:                          # noqa: BLE001
+                    raise ApiError("分类断点定位失败：%s" % e, 400)
+            if not rel:
+                self.config.clear_breakpoint(root)
+                return {"classify_resume": {}, "reset": True}
+            try:
+                saved = self.config.set_breakpoint(root, rel)
+            except config_mod.ConfigError as e:
+                raise ApiError(str(e), 400)
+            return {"classify_resume": {"rel": saved["rel"],
+                                        "id": library.photo_id(saved["rel"])}}
+
+    def startup_status(self) -> dict:
+        background = bool(self.config.get("background_startup", False))
+        try:
+            return self.startup_manager.status(background=background)
+        except Exception as e:                                  # noqa: BLE001
+            return {"supported": False, "enabled": False, "background": background,
+                    "value_name": autostart_mod.VALUE_NAME,
+                    "key": "HKCU\\" + autostart_mod.RUN_KEY,
+                    "method": "registry-run", "error": str(e)}
 
     def timeline(self, offset=0, limit=None, media="all") -> dict:
         with self.lock:
@@ -394,6 +918,14 @@ class AppState:
             page["media"] = kind
             all_unclassified = library.unclassified_photos(self.photos, self.categories)
             page["all_total"] = len(all_unclassified)
+            resume = self.classify_resume()
+            if resume:
+                resume_kind = library.normalize_media_filter(media)
+                filtered = library.filter_media(all_unclassified, resume_kind)
+                idx = next((i for i, p in enumerate(filtered) if p.rel == resume["rel"]), -1)
+                page["resume"] = {"rel": resume["rel"], "id": resume["id"], "index": idx}
+            else:
+                page["resume"] = {}
             return page
 
     def category_page(self, hotkey, offset=0, limit=None, media="all") -> dict:
@@ -441,13 +973,44 @@ class AppState:
 
     # ------------------------------------------------------------ 分拣
     def _classify_target(self, hotkey="", target="") -> dict:
-        """归类目标：既支持快捷键槽位，也支持任意分类/子图库路径。"""
+        """归类目标：快捷键槽位、任意分类/子图库路径、系统实体库（未分类/收藏夹）与内置动作目标（未分类/收藏夹/回收站/跳过）。"""
         text = str(target or "").strip()
         if text:
+            if config_mod.looks_like_action_target(text):
+                try:
+                    action = config_mod.validate_action_target(text)
+                except library.InvalidNameError as e:
+                    raise ApiError(str(e), 400)
+                return {
+                    "id": "",
+                    "hotkey": "",
+                    "name": config_mod.ACTION_DEFAULT_NAMES[action],
+                    "folder": action,
+                    "enabled": True,
+                    "is_top": True,
+                    "action": action,
+                    "system": True,
+                    "pinned": True,
+                }
+            if config_mod.is_system_folder(text):
+                folder = config_mod.canonical_system_folder(text)
+                slot = library.category_by_folder(self.categories, folder)
+                return {
+                    "id": slot.get("id") if slot else "",
+                    "hotkey": slot.get("hotkey") if slot else "",
+                    "name": folder,
+                    "folder": folder,
+                    "enabled": True,
+                    "is_top": True,
+                    "system": True,
+                    "pinned": True,
+                }
             folder = library.validate_target_path(text, self.config.trash_dir_name)
             top = library.top_folder_of(folder).casefold()
             tops = {str(c.get("folder") or "").casefold()
-                    for c in self.categories if library.is_top_folder(c.get("folder"))}
+                    for c in self.categories
+                    if library.is_top_folder(c.get("folder"))
+                    and not config_mod.is_action_target(c.get("folder"))}
             if top not in tops:
                 raise ApiError("目标不在任何分类里：%s" % folder, 404)
             slot = library.category_by_folder(self.categories, folder)
@@ -462,6 +1025,17 @@ class AppState:
         cat = library.category_by_hotkey(self.categories, hotkey)
         if cat is None:
             raise ApiError("快捷键 %s 还没有设置分类（去「设置」里添加）" % (str(hotkey).strip() or "?"), 409)
+        if config_mod.is_action_target(cat.get("folder")):
+            out = dict(cat)
+            out["action"] = cat["folder"]
+            out["system"] = True
+            out["pinned"] = True
+            return out
+        if config_mod.is_system_folder(cat.get("folder")):
+            out = dict(cat)
+            out["system"] = True
+            out["pinned"] = True
+            return out
         return cat
 
     def classify(self, token, hotkey, mode="move", target="") -> dict:
@@ -471,6 +1045,57 @@ class AppState:
         with self.lock:
             root = self.require_root()
             cat = self._classify_target(hotkey, target)
+            action = str(cat.get("action") or "")
+            if action == config_mod.ACTION_SKIP:
+                # 跳过：只跳到下一张，不移动/不修改原文件；同时记录分类断点
+                src = library.decode_photo_id(token, root)
+                rel = library.rel_posix(src, root)
+                self._guard_not_trash(rel)
+                try:
+                    self.config.set_breakpoint(root, rel)
+                except config_mod.ConfigError:
+                    pass
+                return {"action": action, "skipped": [{"id": library.photo_id(rel),
+                                                        "rel": rel}],
+                        "errors": [], "mode": mode,
+                        "category": cat.get("name") or "跳过"}
+            if action == config_mod.ACTION_UNCLASSIFIED:
+                cat = {"id": "", "hotkey": cat.get("hotkey") or "",
+                       "name": library.UNCLASSIFIED_DIR,
+                       "folder": library.UNCLASSIFIED_DIR, "enabled": True,
+                       "system": True, "pinned": True}
+                action = ""
+            if action == config_mod.ACTION_TRASH:
+                # 删除动作 = 移入内置回收站，走与 /api/trash 相同的可撤回记录
+                src = library.decode_photo_id(token, root)
+                rel = library.rel_posix(src, root)
+                self._guard_not_trash(rel)
+                item = self.trash().add(src)
+                self._remove_from_cache(rel)
+                self.undo.push({"kind": "trash", "items": [
+                    {"id": item["id"], "original_rel": item["original_rel"]}]})
+                return {"action": action, "trashed": [item], "errors": [],
+                        "mode": "move", "category": cat.get("name") or ""}
+            if action == config_mod.ACTION_FAVORITE:
+                # 收藏夹动作 = 复制一份进固定「收藏夹」，原照片保留；走 copy_batch 可撤回
+                src = library.decode_photo_id(token, root)
+                rel = library.rel_posix(src, root)
+                self._guard_not_trash(rel)
+                result = library.copy_to_favorites(root, rel)
+                self._add_to_cache(result["dest_rel"])
+                if result.get("already"):
+                    # Item 113：已是同一份收藏副本 → 不再压撤回记录（否则撤回会误删原有副本）
+                    return {"action": action, "copied": [], "already": [result], "errors": [],
+                            "mode": "copy", "category": cat.get("name") or library.FAVORITES_DIR}
+                self.undo.push({
+                    "kind": "copy_batch",
+                    "category": library.FAVORITES_DIR,
+                    "hotkey": cat.get("hotkey") or "",
+                    "items": [{"src_rel": result["src_rel"], "dest_rel": result["dest_rel"],
+                               "size": result.get("size"), "mtime_ns": result.get("mtime_ns")}],
+                })
+                return {"action": action, "copied": [result], "already": [], "errors": [],
+                        "mode": "copy", "category": cat.get("name") or library.FAVORITES_DIR}
             src = library.decode_photo_id(token, root)
             rel = library.rel_posix(src, root)
             self._guard_not_trash(rel)
@@ -502,6 +1127,78 @@ class AppState:
         with self.lock:
             root = self.require_root()
             cat = self._classify_target(hotkey, target)
+            action = str(cat.get("action") or "")
+            if action == config_mod.ACTION_SKIP:
+                skipped, errors = [], []
+                for token in tokens:
+                    try:
+                        src = library.decode_photo_id(token, root)
+                        rel = library.rel_posix(src, root)
+                        self._guard_not_trash(rel)
+                        skipped.append({"id": library.photo_id(rel), "rel": rel})
+                    except Exception as e:                      # noqa: BLE001
+                        errors.append(str(e))
+                if not skipped:
+                    raise ApiError("批量跳过失败：%s" % ("；".join(errors) or "未知原因"), 400)
+                try:
+                    self.config.set_breakpoint(root, skipped[-1]["rel"])
+                except config_mod.ConfigError:
+                    pass
+                return {"action": action, "skipped": skipped, "errors": errors,
+                        "moved": [], "category": cat, "mode": mode}
+            if action == config_mod.ACTION_UNCLASSIFIED:
+                cat = {"id": "", "hotkey": cat.get("hotkey") or "",
+                       "name": library.UNCLASSIFIED_DIR,
+                       "folder": library.UNCLASSIFIED_DIR, "enabled": True,
+                       "system": True, "pinned": True}
+                action = ""
+            if action == config_mod.ACTION_TRASH:
+                trash = self.trash()
+                items, errors = [], []
+                for token in tokens:
+                    try:
+                        src = library.decode_photo_id(token, root)
+                        rel = library.rel_posix(src, root)
+                        self._guard_not_trash(rel)
+                        item = trash.add(src)
+                        self._remove_from_cache(rel)
+                        items.append(item)
+                    except Exception as e:                      # noqa: BLE001
+                        errors.append(str(e))
+                if not items:
+                    raise ApiError("批量移入回收站失败：%s" % ("；".join(errors) or "未知原因"), 400)
+                self.undo.push({"kind": "trash", "items": [
+                    {"id": it["id"], "original_rel": it["original_rel"]} for it in items]})
+                return {"action": action, "trashed": items, "errors": errors,
+                        "moved": [], "category": cat, "mode": "move"}
+            if action == config_mod.ACTION_FAVORITE:
+                copied, already, errors = [], [], []
+                for token in tokens:
+                    try:
+                        src = library.decode_photo_id(token, root)
+                        rel = library.rel_posix(src, root)
+                        self._guard_not_trash(rel)
+                        result = library.copy_to_favorites(root, rel)
+                        self._add_to_cache(result["dest_rel"])
+                        if result.get("already"):
+                            already.append(result)
+                        else:
+                            copied.append(result)
+                    except Exception as e:                      # noqa: BLE001
+                        errors.append(str(e))
+                if not copied and not already:
+                    raise ApiError("批量收藏失败：%s" % ("；".join(errors) or "未知原因"), 400)
+                if copied:
+                    self.undo.push({
+                        "kind": "copy_batch",
+                        "category": library.FAVORITES_DIR,
+                        "hotkey": cat.get("hotkey") or "",
+                        "items": [{"src_rel": c["src_rel"], "dest_rel": c["dest_rel"],
+                                   "size": c.get("size"), "mtime_ns": c.get("mtime_ns")}
+                                  for c in copied],
+                    })
+                return {"action": action, "copied": copied, "already": already, "errors": errors,
+                        "moved": [], "category": cat, "mode": "copy"}
             moved, errors = [], []
             for token in tokens:
                 try:
@@ -536,14 +1233,17 @@ class AppState:
             return {"moved": moved, "errors": errors, "category": cat, "mode": mode}
 
     def favorite_photos(self, tokens) -> dict:
-        """收藏 = 复制一份到固定 `收藏夹`，原照片保留原地；整批一条 copy 撤回记录。"""
+        """收藏 = 复制一份到固定 `收藏夹`，原照片保留原地；整批一条 copy 撤回记录。
+
+        Item 113：已有同一份逐字节副本时不再重复复制（返回 already 列表），避免生成 `xxx (2).jpg`。
+        """
         if not isinstance(tokens, list) or not tokens:
             raise ApiError("没有指定要收藏的图片")
         if len(tokens) > 200:
             raise ApiError("一次最多处理 200 张")
         with self.lock:
             root = self.require_root()
-            copied, errors = [], []
+            copied, already, errors = [], [], []
             for token in tokens:
                 try:
                     src = library.decode_photo_id(token, root)
@@ -551,20 +1251,25 @@ class AppState:
                     self._guard_not_trash(rel)
                     result = library.copy_to_favorites(root, rel)
                     self._add_to_cache(result["dest_rel"])
-                    copied.append(result)
+                    if result.get("already"):
+                        already.append(result)
+                    else:
+                        copied.append(result)
                 except Exception as e:                          # noqa: BLE001
                     errors.append(str(e))
-            if not copied:
+            if not copied and not already:
                 raise ApiError("收藏失败：%s" % ("；".join(errors) or "未知原因"), 400)
-            self.undo.push({
-                "kind": "copy_batch",
-                "category": library.FAVORITES_DIR,
-                "hotkey": "",
-                "items": [{"src_rel": c["src_rel"], "dest_rel": c["dest_rel"],
-                           "size": c.get("size"), "mtime_ns": c.get("mtime_ns")}
-                          for c in copied],
-            })
-            return {"copied": copied, "errors": errors, "folder": library.FAVORITES_DIR}
+            if copied:
+                self.undo.push({
+                    "kind": "copy_batch",
+                    "category": library.FAVORITES_DIR,
+                    "hotkey": "",
+                    "items": [{"src_rel": c["src_rel"], "dest_rel": c["dest_rel"],
+                               "size": c.get("size"), "mtime_ns": c.get("mtime_ns")}
+                              for c in copied],
+                })
+            return {"copied": copied, "already": already, "errors": errors,
+                    "folder": library.FAVORITES_DIR}
 
     def favorites(self, offset=0, limit=None, media="all") -> dict:
         with self.lock:
@@ -588,8 +1293,109 @@ class AppState:
             result = library.rename_photo(root, rel, name, self.config.trash_dir_name)
             self.undo.remap_photo(rel, result["rel"])
             self._move_in_cache(rel, result["rel"])
+            try:
+                self.ledger().rename_path(rel, result["rel"], file_name=result["name"])
+            except Exception as e:                              # noqa: BLE001
+                self.warn("重命名后同步元数据账本失败（下次扫描会自动修正）：%s" % e)
+            try:
+                self.config.remap_photo_paths(root, rel, result["rel"])
+            except Exception as e:                              # noqa: BLE001
+                self.warn("重命名后同步封面/分类断点失败：%s" % e)
             photo = next((p.to_dict() for p in self.photos if p.rel == result["rel"]), None)
             return {"renamed": result, "photo": photo}
+
+    def photo_info(self, token) -> dict:
+        """照片「ⓘ 具体信息」：文件名/路径/大小/分辨率/拍摄时间/相机/地点/来源等（带兜底值）。"""
+        with self.lock:
+            root = self.require_root()
+            src = library.decode_photo_id(token, root)
+            rel = library.rel_posix(src, root)
+            self._guard_not_trash(rel)
+            try:
+                st = src.stat()
+                size = int(st.st_size)
+                mtime = float(st.st_mtime)
+            except OSError as e:
+                raise ApiError("照片信息读取失败：%s" % e, 404)
+            meta = None
+            try:
+                meta = self.ledger().get_by_rel(rel)
+            except Exception:                                   # noqa: BLE001
+                meta = None
+            if not meta:
+                try:
+                    built = library.build_photo_metadata(
+                        src, file_name=src.name, file_size=size, mtime=mtime,
+                        source_fallback=library.source_fallback_from_rel(rel))
+                    meta = {
+                        "taken_at": built["taken_at"],
+                        "taken_at_ts": built["taken_at_ts"],
+                        "location": built["location"],
+                        "camera": built["camera"],
+                        "source": built["source"],
+                        "sha256": "",
+                    }
+                except Exception:                               # noqa: BLE001
+                    meta = {}
+            width, height = library.media_dimensions(src)
+            resolution = ("%d × %d" % (width, height)) if (width and height) else "未知"
+            media_type = library.media_type_for(src.name) or "image"
+            name = src.name
+            return {
+                "ok": True,
+                "photo": {
+                    "id": library.photo_id(rel),
+                    "rel": rel,
+                    "name": name,
+                    "path": str(src),
+                    "folder": str(src.parent),
+                    "size": size,
+                    "mtime": mtime,
+                    "modified_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(mtime)),
+                    "media_type": media_type,
+                    "width": width,
+                    "height": height,
+                    "resolution": resolution,
+                    "taken_at": (meta or {}).get("taken_at") or time.strftime(
+                        "%Y-%m-%d %H:%M:%S", time.localtime(mtime)),
+                    "camera": (meta or {}).get("camera") or library.META_DEFAULT_CAMERA,
+                    "location": (meta or {}).get("location") or library.META_DEFAULT_LOCATION,
+                    "source": (meta or {}).get("source") or library.META_DEFAULT_SOURCE,
+                    "sha256": (meta or {}).get("sha256") or "",
+                },
+            }
+
+    def reveal_photo(self, token) -> dict:
+        """校验照片严格位于当前图库目录内后，在资源管理器中高亮选中（仅本机回环接口调用）。"""
+        with self.lock:
+            root = self.require_root()
+            text = str(token or "").strip()
+            if not text:
+                raise ApiError("缺少照片 id", 400)
+            try:
+                src = library.decode_photo_id(text, root)
+            except library.InvalidPathError as e:
+                if "不存在" in str(e):
+                    raise ApiError("照片不存在：%s" % e, 404)
+                raise ApiError("照片路径不在当前图库内或非法：%s" % e, 403)
+            except library.PhotoSorterError as e:
+                raise ApiError("照片不存在：%s" % e, 404)
+            rel = library.rel_posix(src, root)
+            self._guard_not_trash(rel)
+            try:
+                resolved = src.resolve()
+                root_resolved = Path(root).resolve()
+            except OSError as e:
+                raise ApiError("照片路径无法解析：%s" % e, 404)
+            if not library.is_within(resolved, root_resolved):
+                raise ApiError("照片不在当前图库目录内", 403)
+            if not resolved.is_file():
+                raise ApiError("照片文件不存在", 404)
+            try:
+                reveal_in_explorer(resolved)
+            except OSError as e:
+                raise ApiError("无法在资源管理器中打开：%s" % e, 500)
+            return {"ok": True, "rel": rel, "name": resolved.name}
 
     def trash_photos(self, tokens) -> dict:
         if not isinstance(tokens, list) or not tokens:
@@ -1014,7 +1820,7 @@ class AppState:
                         result = library.restore_directory(root, new_rel, old_rel,
                                                            self.config.trash_dir_name)
                         restored_rel = result["restored_rel"]
-                        cats, changed = library.remap_slot_prefix(
+                        cats, changed = config_mod.remap_slot_prefix(
                             self.categories, new_rel, restored_rel,
                             self.config.trash_dir_name)
                         if changed:
@@ -1126,6 +1932,17 @@ class AppState:
         with self.lock:
             return self._purge_expired()
 
+    def _guard_system_delete(self, folder, name="") -> None:
+        """三大系统库（未分类/收藏夹/回收站）及其动作快捷方式不可删除。"""
+        text = str(folder or "").strip().replace("\\", "/").strip("/")
+        top = text.split("/", 1)[0] if text else ""
+        if (config_mod.is_system_folder(text) or config_mod.is_system_folder(top)
+                or config_mod.is_action_target(text)
+                or top.casefold() == self.config.trash_dir_name.casefold()
+                or top.casefold() == library.DEFAULT_TRASH_DIR.casefold()):
+            raise ApiError("系统图库「%s」不可删除（只能解绑快捷键，文件夹和照片永远保留）"
+                           % (str(name or top or text).strip() or text), 403)
+
     # ------------------------------------------------------------ 设置 / 类目
     def _persist_categories(self, cats) -> list[dict]:
         """把类目列表写进当前图库配置（没有图库时写全局），返回规整后的列表。"""
@@ -1141,9 +1958,9 @@ class AppState:
     def add_category(self, name, hotkey=None) -> dict:
         """添加分类（数量不限）；文件夹名=分类名，目录安全创建/认领。"""
         with self.lock:
-            cats, cat = library.add_category(self.categories, name,
-                                             self.config.trash_dir_name, hotkey=hotkey)
-            if self.root is not None:
+            cats, cat = config_mod.add_category(self.categories, name,
+                                                self.config.trash_dir_name, hotkey=hotkey)
+            if self.root is not None and not config_mod.is_action_target(cat["folder"]):
                 library.ensure_target_dir(self.root, cat["folder"], self.config.trash_dir_name)
             self._persist_categories(cats)
             return {"category": cat, "categories": self.categories}
@@ -1152,7 +1969,7 @@ class AppState:
         """右键重命名分类：同步改分类名与（自动跟随的）文件夹名，防重名合并。"""
         with self.lock:
             root = self.require_root()
-            cats, detail = library.rename_category(
+            cats, detail = config_mod.rename_category(
                 self.categories, key, name, root=root,
                 trash_dir_name=self.config.trash_dir_name)
             try:
@@ -1184,13 +2001,14 @@ class AppState:
     def delete_category(self, key, mode=None) -> dict:
         """安全删除分类：空目录直接移除；非空必须选「移回未分类」或「移入回收站」。
 
-        安全红线：分类里的照片只能移动（回未分类 / 进内置回收站），绝不静默物理删除。
+        用户红线：分类里的照片只能移动（回未分类 / 进内置回收站），绝不静默物理删除。
         子图库快捷槽走这里时只删槽位，绝不删目录（目录删除走 /api/subalbum/delete）。
         """
         with self.lock:
             cat = library.find_category(self.categories, key)
             if cat is None or not str(cat.get("name") or "").strip():
                 raise ApiError("分类 %s 不存在" % (str(key).strip() or "?"), 404)
+            self._guard_system_delete(cat.get("folder"), cat.get("name"))
             mode = str(mode or "").strip() or None
             if mode not in (None, "unclassified", "trash"):
                 raise ApiError("删除分类的处理方式只能选「移回未分类」(unclassified) 或「移入回收站」(trash)")
@@ -1204,11 +2022,23 @@ class AppState:
                 "slots_dropped": [],
                 "slot_only": False,
             }
+            if config_mod.is_action_target(cat.get("folder")):
+                # 内置动作快捷键：只移除配置里的动作槽位，绝不碰磁盘/照片
+                detail["slot_only"] = True
+                detail["action"] = cat["folder"]
+                cats, removed = config_mod.remove_category(
+                    self.categories, cat.get("id") or key,
+                    self.config.trash_dir_name)
+                detail["category"] = removed
+                self._persist_categories(cats)
+                return {"deleted": detail, "moved_count": 0, "trashed_count": 0,
+                        "categories": self.categories}
             if not library.is_top_folder(cat["folder"]):
                 # 子图库快捷槽：只解除快捷键绑定，目录与照片原样保留。
                 detail["slot_only"] = True
-                cats, removed = library.remove_category(self.categories, cat.get("id") or key,
-                                                        self.config.trash_dir_name)
+                cats, removed = config_mod.remove_category(
+                    self.categories, cat.get("id") or key,
+                    self.config.trash_dir_name)
                 detail["category"] = removed
                 self._persist_categories(cats)
                 return {"deleted": detail, "moved_count": 0, "trashed_count": 0,
@@ -1281,11 +2111,11 @@ class AppState:
                                    % leftover, 409)
 
             # 分类删掉后，指向它或它下面子图库的快捷槽全部失效 → 一起移除
-            cats, dropped = library.drop_slots_under(self.categories, cat["folder"],
+            cats, dropped = config_mod.drop_slots_under(self.categories, cat["folder"],
                                                      self.config.trash_dir_name)
             detail["slots_dropped"] = [c["hotkey"] + ":" + c["folder"] for c in dropped]
             if not any(str(c.get("id")) == str(cat.get("id")) for c in dropped):
-                cats, removed = library.remove_category(cats, cat.get("id") or key,
+                cats, removed = config_mod.remove_category(cats, cat.get("id") or key,
                                                         self.config.trash_dir_name)
                 detail["category"] = removed
             try:
@@ -1336,37 +2166,57 @@ class AppState:
             except Exception as e:                                  # noqa: BLE001
                 self.warn("删除分类失败后从回收站挪回文件也失败：%s" % e)
 
-    def import_last_categories(self) -> list[dict]:
-        """显式把上一次保存的分类配置导入当前图库（不覆盖已有分类）。"""
-        with self.lock:
-            root = self.require_root()
-            if self.categories:
-                raise ApiError("当前图库已经有分类，不能再用「导入上次分类配置」覆盖", 409)
-            last = self.config.last_categories()
-            if not last:
-                raise ApiError("没有可导入的上一次分类配置", 409)
-            cats = self.config.import_last_categories(root)
-            self.categories = cats
-            self.config.set_last_library(root)
-            self.log("导入上次分类配置：%d 个分类" % len(cats))
-            return cats
-
     def save_categories(self, raw) -> list[dict]:
-        cats = library.normalize_categories(raw, self.config.trash_dir_name)
+        cats = config_mod.normalize_categories(raw, self.config.trash_dir_name)
         tops = {str(c.get("folder") or "").casefold()
-                for c in cats if library.is_top_folder(c.get("folder"))}
+                for c in cats
+                if library.is_top_folder(c.get("folder"))
+                and not config_mod.is_action_target(c.get("folder"))}
         for c in cats:
             folder = str(c.get("folder") or "")
+            if config_mod.is_action_target(folder):
+                continue
             if not library.is_top_folder(folder) \
                     and library.top_folder_of(folder).casefold() not in tops:
                 raise ApiError("子图库目标必须先有顶级分类：%s" % folder, 400)
         with self.lock:
             return self._persist_categories(cats)
 
+    def set_mobile_quick_buttons(self, raw) -> list[dict]:
+        """校验并持久化手机端 5 个快捷分类按钮（最多 5 项，全局配置）。"""
+        with self.lock:
+            try:
+                return self.config.set_mobile_quick_buttons(raw)
+            except config_mod.ConfigError as e:
+                raise ApiError(str(e), 400)
+
+    def _action_targets_payload(self) -> list[dict]:
+        """内置动作快捷键槽位（供 /api/targets 展示/保留，非图库目录）。"""
+        out = []
+        for c in self.categories:
+            folder = str(c.get("folder") or "")
+            if not config_mod.is_action_target(folder):
+                continue
+            out.append({
+                "path": folder,
+                "name": c.get("name") or config_mod.ACTION_DEFAULT_NAMES.get(folder, folder),
+                "depth": 1,
+                "is_top": True,
+                "hotkey": c.get("hotkey") or "",
+                "slot_id": c.get("id") or "",
+                "count": 0,
+                "action": True,
+                "enabled": bool(c.get("enabled", True)),
+            })
+        return out
+
     def remove_slot(self, key) -> dict:
         """只删除一个快捷槽（不动目录/照片）；子图库槽位删除走这里。"""
         with self.lock:
-            cats, removed = library.remove_category(self.categories, key,
+            cat = library.find_category(self.categories, key)
+            if cat is not None:
+                self._guard_system_delete(cat.get("folder"), cat.get("name"))
+            cats, removed = config_mod.remove_category(self.categories, key,
                                                     self.config.trash_dir_name)
             self._persist_categories(cats)
             return {"removed": removed, "categories": self.categories}
@@ -1379,7 +2229,8 @@ class AppState:
             raise ApiError("这个操作只能用于分类里的子图库：%s" % text, 409)
         top = library.top_folder_of(text).casefold()
         tops = {str(c.get("folder") or "").casefold() for c in self.categories
-                if library.is_top_folder(c.get("folder")) and c.get("enabled")}
+                if library.is_top_folder(c.get("folder")) and c.get("enabled")
+                and not config_mod.is_action_target(c.get("folder"))}
         if top not in tops:
             raise ApiError("只能在分类图库里操作子图库：%s" % text, 409)
         return text
@@ -1397,7 +2248,7 @@ class AppState:
             root = self.require_root()
             rel = self._require_category_path(rel, require_sub=True)
             result = library.rename_subalbum(root, rel, name, self.config.trash_dir_name)
-            cats, changed = library.remap_slot_prefix(
+            cats, changed = config_mod.remap_slot_prefix(
                 self.categories, result["old_rel"], result["rel"], self.config.trash_dir_name)
             if changed:
                 self._persist_categories(cats)
@@ -1414,6 +2265,7 @@ class AppState:
         """安全删除子图库：空目录直接移除；非空必须移回未分类或进回收站。"""
         with self.lock:
             root = self.require_root()
+            self._guard_system_delete(rel)
             rel = self._require_category_path(rel, require_sub=True)
             mode = str(mode or "").strip() or None
             if mode not in (None, "unclassified", "trash"):
@@ -1483,7 +2335,7 @@ class AppState:
             if leftover.exists():
                 raise ApiError("子图库目录里仍有程序不能自动处理的条目，未删除：%s" % leftover, 409)
 
-            cats, dropped = library.drop_slots_under(self.categories, rel,
+            cats, dropped = config_mod.drop_slots_under(self.categories, rel,
                                                      self.config.trash_dir_name)
             detail["slots_dropped"] = [c["hotkey"] + ":" + c["folder"] for c in dropped]
             self._persist_categories(cats)
@@ -1503,8 +2355,55 @@ class AppState:
     def targets(self) -> dict:
         with self.lock:
             root = self.require_root()
-            data = library.targets_tree(root, self.categories, self.photos,
-                                        self.config.trash_dir_name)
+            regular = [c for c in self.categories
+                       if not config_mod.is_action_target(c.get("folder"))]
+            data = dict(library.targets_tree(root, regular, self.photos,
+                                             self.config.trash_dir_name))
+            actions = self._action_targets_payload()
+            action_by_folder = {}
+            for item in actions:
+                action_by_folder[str(item.get("path") or "")] = item
+            counts = self.counts()
+            def _hotkey_of(action_path):
+                hit = action_by_folder.get(action_path) or {}
+                return {"hotkey": hit.get("hotkey") or "",
+                        "slot_id": hit.get("slot_id") or ""}
+            pinned = [
+                {
+                    "path": library.UNCLASSIFIED_DIR,
+                    "name": library.UNCLASSIFIED_DIR,
+                    "depth": 1, "is_top": True, "count": counts.get("unclassified", 0),
+                    "system": True, "pinned": True, "kind": "unclassified",
+                    "action": False, "enabled": True,
+                    **_hotkey_of(config_mod.ACTION_UNCLASSIFIED),
+                },
+                {
+                    "path": library.FAVORITES_DIR,
+                    "name": library.FAVORITES_DIR,
+                    "depth": 1, "is_top": True, "count": counts.get("favorites", 0),
+                    "system": True, "pinned": True, "kind": "favorites",
+                    "action": False, "enabled": True,
+                    "hotkey": "", "slot_id": "",
+                },
+                {
+                    "path": config_mod.ACTION_TRASH,
+                    "name": "回收站",
+                    "depth": 1, "is_top": True, "count": counts.get("trash", 0),
+                    "system": True, "pinned": True, "kind": "trash",
+                    "action": True, "enabled": True,
+                    **_hotkey_of(config_mod.ACTION_TRASH),
+                },
+                {
+                    "path": config_mod.ACTION_SKIP,
+                    "name": "跳过",
+                    "depth": 1, "is_top": True, "count": 0,
+                    "system": True, "pinned": True, "kind": "skip",
+                    "action": True, "enabled": True,
+                    **_hotkey_of(config_mod.ACTION_SKIP),
+                },
+            ]
+            data["targets"] = pinned + list(data.get("targets") or [])
+            data["actions"] = actions
             return data
 
     # ------------------------------------------------------------ 图库/子图库目录操作
@@ -1518,7 +2417,7 @@ class AppState:
     def ensure_category_dir(self, rel) -> dict:
         """点分类卡片时目录还没建：只对配置里的分类/子图库安全补建缺失目录。
 
-        点分类先进普通文件夹浏览视图，绝不因为目录不存在就跳去
+        用户要求点分类先进普通文件夹浏览视图，绝不因为目录不存在就跳去
         带快捷键的分拣页。这里只处理「配置里已有、磁盘上还没建（或被手动
         移走）」的目录：逐段校验符号链接/junction，绝不跟随、绝不越出图库根，
         也不认领配置之外的名字——`/api/dir/ensure` 只认配置里已有的分类/子图库
@@ -1555,7 +2454,7 @@ class AppState:
                     if mode == "move":
                         result = library.move_directory(root, rel, target,
                                                         self.config.trash_dir_name)
-                        cats, changed = library.remap_slot_prefix(
+                        cats, changed = config_mod.remap_slot_prefix(
                             self.categories, result["old_rel"], result["new_rel"],
                             self.config.trash_dir_name)
                         if changed:
@@ -1634,6 +2533,7 @@ class AppState:
 
     def dir_delete(self, rel, mode=None) -> dict:
         with self.lock:
+            self._guard_system_delete(rel)
             path = self._dir_path(rel)
             if library.is_top_folder(path):
                 cat = library.category_by_folder(self.categories, path)
@@ -1642,7 +2542,19 @@ class AppState:
                 return self.delete_category(cat.get("id") or cat["hotkey"], mode)
             return self.delete_subalbum(path, mode)
 
-    # ------------------------------------------------------------ 投喂图库
+    # ------------------------------------------------------------ 投喂图库（两条入口：进未分类 / 导入成图库）
+    def _existing_ledger_hashes(self) -> set:
+        """先懒补扫元数据账本，再取当前图库全部已入账 SHA-256 供投喂去重。"""
+        try:
+            self._ensure_meta_index()
+        except Exception as e:                                  # noqa: BLE001
+            self.warn("补扫元数据账本失败（去重集可能不完整）：%s" % e)
+        try:
+            return self.ledger().all_hashes()
+        except Exception as e:                                  # noqa: BLE001
+            self.warn("读取元数据账本哈希失败：%s" % e)
+            return set()
+
     def feed(self, paths_list, keep_structure=False) -> dict:
         if not isinstance(paths_list, list):
             raise ApiError("paths 必须是路径数组")
@@ -1650,25 +2562,343 @@ class AppState:
             raise ApiError("一次最多投喂 500 个路径")
         with self.lock:
             root = self.require_root()
+            existing = self._existing_ledger_hashes()
             result = library.feed_paths(root, paths_list,
                                         keep_structure=bool(keep_structure),
-                                        trash_dir_name=self.config.trash_dir_name)
+                                        trash_dir_name=self.config.trash_dir_name,
+                                        dedupe=True, existing_hashes=existing)
             result["total"] = self._rescan()
+            try:
+                self._ensure_meta_index()
+            except Exception as e:                              # noqa: BLE001
+                self.warn("投喂后元数据入账失败（不影响落盘）：%s" % e)
             result["counts"] = self.counts()
+            result["mode"] = "unclassified"
             return result
 
-    def feed_upload(self, temp_path, name, mtime=None, rel_dirs=(), refresh=True) -> dict:
-        """浏览器拖拽/选择上传的单个文件：落到 `未分类`（可选保留子目录）。"""
+    def import_folders_as_gallery(self, paths_list) -> dict:
+        """🗂️ 导入文件夹成图库：直接复制到图库根目录保留层级，立即同步成一级/多级图库。"""
+        if not isinstance(paths_list, list):
+            raise ApiError("paths 必须是文件夹路径数组")
+        if len(paths_list) > 500:
+            raise ApiError("一次最多导入 500 个文件夹")
         with self.lock:
             root = self.require_root()
-            result = library.ingest_file(root, temp_path, library.UNCLASSIFIED_DIR,
-                                         tuple(rel_dirs or ()),
+            existing = self._existing_ledger_hashes()
+            before = {str(c.get("folder") or "") for c in self.categories}
+            result = library.import_folders_as_gallery(
+                root, paths_list, trash_dir_name=self.config.trash_dir_name,
+                existing_hashes=existing)
+            result["total"] = self._rescan()
+            self._sync_categories_from_disk(root)
+            after = [str(c.get("folder") or "") for c in self.categories]
+            result["categories_added"] = [f for f in after if f and f not in before]
+            try:
+                self._ensure_meta_index()
+            except Exception as e:                              # noqa: BLE001
+                self.warn("导入图库后元数据入账失败（不影响落盘）：%s" % e)
+            result["categories"] = [str(c.get("folder") or "") for c in self.categories
+                                    if library.is_top_folder(c.get("folder"))]
+            result["targets"] = self.targets()
+            result["counts"] = self.counts()
+            result["mode"] = "gallery"
+            return result
+
+    def _import_target_rel(self, target) -> str:
+        """解析直接导入目标图库：未分类 / 收藏夹 / 已配置分类（含多级子图库）下的相对路径。"""
+        text = str(target or "").strip().replace("\\", "/").strip("/")
+        if not text:
+            return library.UNCLASSIFIED_DIR
+        if config_mod.is_system_folder(text):
+            return config_mod.canonical_system_folder(text)
+        folder = library.validate_target_path(text, self.config.trash_dir_name)
+        top = library.top_folder_of(folder).casefold()
+        tops = {str(c.get("folder") or "").casefold() for c in self.categories
+                if library.is_top_folder(c.get("folder"))
+                and not config_mod.is_action_target(c.get("folder"))}
+        if top not in tops:
+            raise ApiError("目标图库不存在：%s" % folder, 404)
+        return folder
+
+    def feed_upload(self, temp_path, name, mtime=None, rel_dirs=(), refresh=True,
+                    target="", source="", gallery=False) -> dict:
+        """浏览器拖拽/选择上传的单个文件：进未分类 / 直投指定图库 / 导入文件夹成图库（均 SHA-256 去重 + 元数据入账）。"""
+        with self.lock:
+            root = self.require_root()
+            rel_parts = tuple(str(p).strip() for p in (rel_dirs or ()) if str(p).strip())
+            if gallery:
+                if not rel_parts:
+                    raise ApiError("导入文件夹成图库需要保留文件夹层级（顶层文件夹/子目录）", 400)
+                rel_path = library.validate_target_path(
+                    "/".join(rel_parts), self.config.trash_dir_name)
+                parts = rel_path.split("/")
+                target_rel = parts[0]
+                rel_parts = tuple(parts[1:])
+                target_explicit = True
+                gallery_import = True
+            else:
+                target_explicit = bool(str(target or "").strip())
+                target_rel = self._import_target_rel(target)
+                gallery_import = False
+            sha = library.compute_file_sha256(temp_path)
+            try:
+                self._ensure_meta_index()
+            except Exception:                                   # noqa: BLE001
+                pass
+            existing = self.ledger().get(sha) if sha else None
+            if existing is not None:
+                payload = {
+                    "ok": True, "duplicate": True, "skipped": True, "sha256": sha,
+                    "target": target_rel, "gallery": bool(gallery_import),
+                    "rel": str(existing.get("rel_path") or ""),
+                    "dest_rel": str(existing.get("rel_path") or ""),
+                    "name": str(existing.get("file_name") or ""),
+                    "media_type": library.media_type_for(
+                        str(existing.get("file_name") or name)),
+                    "message": "检测到相同内容（SHA-256 重复），已跳过",
+                }
+                if refresh:
+                    payload["total"] = len(self.photos)
+                    payload["counts"] = self.counts()
+                return payload
+            result = library.ingest_file(root, temp_path, target_rel,
+                                         rel_parts,
                                          self.config.trash_dir_name, verify=True,
                                          mtime=mtime, dest_name=name)
+            rel = str(result["dest_rel"])
+            final_path = root / Path(*rel.split("/"))
+            try:
+                st = final_path.stat()
+                actual_size = int(st.st_size)
+                actual_mtime = float(st.st_mtime)
+            except OSError as e:
+                raise ApiError("上传文件落盘后读不到：%s" % e, 500)
+            source_hint = library.clean_meta_text(source, 64) or (
+                "导入图库" if gallery_import or (
+                    target_explicit and target_rel != library.UNCLASSIFIED_DIR)
+                else "投喂图库")
+            meta = library.build_photo_metadata(
+                final_path, file_name=final_path.name, file_size=actual_size,
+                mtime=actual_mtime, source_hint=source_hint,
+                source_fallback=library.source_fallback_from_rel(rel))
+            if sha:
+                try:
+                    self.ledger().record(
+                        sha, rel_path=rel, file_name=final_path.name,
+                        file_size=actual_size, meta=meta, mtime=actual_mtime)
+                    self.ledger().set_file_index(rel, sha, actual_size, actual_mtime)
+                except Exception as e:                          # noqa: BLE001
+                    self.warn("导入后写入元数据账本失败（不影响落盘）：%s" % e)
+            result.update({
+                "ok": True, "duplicate": False, "skipped": False,
+                "sha256": sha, "rel": rel, "dest_rel": rel, "target": target_rel,
+                "gallery": bool(gallery_import),
+                "size": actual_size, "mtime": actual_mtime,
+                "photo": library.photo_meta_dict(
+                    library.Photo(rel, actual_mtime, actual_size), {
+                        "sha256": sha, **meta}),
+            })
             if refresh:
                 result["total"] = self._rescan()
                 result["counts"] = self.counts()
             return result
+
+    # ------------------------------------------------------------ 手机备份 / 元数据
+    def ledger(self) -> library.BackupLedger:
+        """懒加载 SQLite 去重/元数据账本（app_home/backup_ledger.db，绝不写进照片目录）。"""
+        with self.lock:
+            led = getattr(self, "_backup_ledger", None)
+            if led is None:
+                led = library.BackupLedger(self.app_home / library.BACKUP_LEDGER_FILENAME)
+                self._backup_ledger = led
+            return led
+
+    def _ensure_meta_index(self) -> dict:
+        """惰性补扫当前图库：未入账照片补算 sha256 + 元数据，未变化照片直接复用路径缓存。"""
+        root = self.require_root()
+        return self.ledger().sync_photos(root, self.photos, self.config.trash_dir_name)
+
+    def backup_check(self, payload) -> dict:
+        """手机端上传前批量查重：返回已在账本中的哈希与需要上传的哈希。"""
+        if not isinstance(payload, dict):
+            raise ApiError("请求体必须是 JSON 对象")
+        items = payload.get("items")
+        if not isinstance(items, list):
+            raise ApiError("items 必须是数组")
+        if len(items) > MAX_BACKUP_CHECK_ITEMS:
+            raise ApiError("items 数量超过上限 %d" % MAX_BACKUP_CHECK_ITEMS, 413)
+        hashes = []
+        seen = set()
+        for idx, item in enumerate(items):
+            if not isinstance(item, dict):
+                raise ApiError("items[%d] 必须是对象" % idx)
+            raw_sha = item.get("sha256")
+            sha = library.BackupLedger.normalize_sha256(raw_sha)
+            if not sha:
+                raise ApiError("items[%d].sha256 必须是 64 位十六进制" % idx)
+            if item.get("size") is not None:
+                try:
+                    size_val = int(item.get("size"))
+                except (TypeError, ValueError):
+                    raise ApiError("items[%d].size 非法" % idx)
+                if size_val < 0:
+                    raise ApiError("items[%d].size 非法" % idx)
+            if item.get("name") is not None and not isinstance(item.get("name"), str):
+                raise ApiError("items[%d].name 必须是字符串" % idx)
+            if sha not in seen:
+                seen.add(sha)
+                hashes.append(sha)
+        with self.lock:
+            self._ensure_meta_index()
+            existing_set = self.ledger().existing_hashes(hashes)
+        existing = [h for h in hashes if h in existing_set]
+        need = [h for h in hashes if h not in existing_set]
+        # existing_hashes / need_hashes 是契约字段；existing / pending 是给当前前端
+        # normalizeBackupCheck 的兼容别名（内容相同）
+        return {"ok": True, "existing_hashes": existing, "need_hashes": need,
+                "existing": existing, "pending": need}
+
+    def backup_upload(self, temp_path, computed_sha256, *, claimed_sha256="",
+                      filename="", source="", device="", mtime=None) -> dict:
+        """保存手机备份上传文件：服务端哈希去重 → 新文件提取 EXIF/兜底元数据 → 安全入库。"""
+        sha = library.BackupLedger.normalize_sha256(computed_sha256)
+        if not sha:
+            raise ApiError("服务端计算 sha256 失败", 500)
+        claimed = library.BackupLedger.normalize_sha256(claimed_sha256) if claimed_sha256 else ""
+        safe_name = library.safe_upload_filename(filename)
+        source_text = library.clean_meta_text(source, 64)
+        source_label = library.normalize_source_label(source_text, fallback="")
+        source_folder = library.safe_folder_segment(source_label, self.config.trash_dir_name)
+        if not source_text:
+            # 未上报来源时，兜底来源文件夹名（手机备份/<folder>）
+            source_label = source_folder
+        device_model = library.clean_device_model(device)
+        mtime_val = None
+        if mtime is not None:
+            try:
+                mtime_val = float(mtime)
+            except (TypeError, ValueError):
+                mtime_val = None
+            if mtime_val is not None and (mtime_val <= 0 or not math.isfinite(mtime_val)):
+                mtime_val = None
+        with self.lock:
+            root = self.require_root()
+            # 惰性补扫已有图库后再查账本：已有照片同样参与严格去重
+            self._ensure_meta_index()
+            if self.ledger().get(sha) is not None:
+                return {"ok": True, "duplicate": True, "skipped": True, "sha256": sha}
+            # Item 115：手机相册备份与电脑端投喂统一落进 `未分类/<来源>/`（仍走 SHA-256 去重与元数据入账）
+            result = library.ingest_file(
+                root, temp_path, library.UNCLASSIFIED_DIR, (source_folder,),
+                self.config.trash_dir_name, verify=True, mtime=mtime_val,
+                dest_name=safe_name)
+            rel = str(result["dest_rel"])
+            final_path = root / Path(*rel.split("/"))
+            try:
+                st = final_path.stat()
+                file_size = int(st.st_size)
+                actual_mtime = float(st.st_mtime)
+            except OSError as e:
+                raise ApiError("上传文件落盘后读不到：%s" % e, 500)
+            meta = library.build_photo_metadata(
+                final_path, file_name=final_path.name, file_size=file_size,
+                mtime=actual_mtime, source_hint=source_label,
+                source_fallback=source_folder, device_model=device_model)
+            row = self.ledger().record(
+                sha, rel_path=rel, file_name=final_path.name, file_size=file_size,
+                meta=meta, mtime=actual_mtime)
+            self.ledger().set_file_index(rel, sha, file_size, actual_mtime)
+            self._add_to_cache(rel)
+            photo = next((p for p in self.photos if p.rel == rel), None)
+            if photo is None:
+                photo = library.Photo(rel, actual_mtime, file_size)
+            photo_dict = library.photo_meta_dict(photo, row)
+            payload = {
+                "ok": True,
+                "duplicate": False,
+                "skipped": False,
+                "sha256": sha,
+                "rel": rel,
+                "name": final_path.name,
+                "size": file_size,
+                "mtime": actual_mtime,
+                "taken_at": meta["taken_at"],
+                "taken_at_ts": meta["taken_at_ts"],
+                "location": meta["location"],
+                "camera": meta["camera"],
+                "source": meta["source"],
+                "photo": photo_dict,
+                "total": len(self.photos),
+            }
+            if claimed and claimed != sha:
+                # 服务端始终以重新计算出的真实 sha256 为准，只如实标注客户端哈希不一致
+                payload["claimed_sha256_mismatch"] = True
+            return payload
+
+    def meta_facets(self) -> dict:
+        """虚拟图库分面：来源 / 相机 / 地点（基于当前图库全部照片的账本元数据）。"""
+        with self.lock:
+            self.require_root()
+            self._ensure_meta_index()
+            metas = self.ledger().meta_by_rels([p.rel for p in self.photos])
+            ordered = [metas.get(p.rel) or {} for p in self.photos]
+            sources = library.facet_counts(ordered, "source",
+                                           library.META_DEFAULT_SOURCE)
+            cameras = library.facet_counts(ordered, "camera",
+                                           library.META_DEFAULT_CAMERA)
+            locations = library.facet_counts(ordered, "location",
+                                             library.META_DEFAULT_LOCATION)
+            # sources/cameras/locations 是契约字段；source/camera/location 是给当前前端
+            # normalizeFacetsPayload 的兼容别名（内容相同）
+            return {
+                "ok": True,
+                "sources": sources,
+                "cameras": cameras,
+                "locations": locations,
+                "source": sources,
+                "camera": cameras,
+                "location": locations,
+            }
+
+    def meta_photos(self, facet, value, offset=0, limit=None, media="all") -> dict:
+        """按虚拟图库分面（source/camera/location + 值）返回照片卡片列表（分页）。"""
+        facet_key = str(facet or "").strip().lower()
+        if facet_key not in ("source", "camera", "location"):
+            raise ApiError("facet 必须是 source / camera / location")
+        value_text = str(value or "").strip()
+        if not value_text:
+            raise ApiError("缺少 value 参数")
+        default_map = {
+            "source": library.META_DEFAULT_SOURCE,
+            "camera": library.META_DEFAULT_CAMERA,
+            "location": library.META_DEFAULT_LOCATION,
+        }
+        with self.lock:
+            self.require_root()
+            self._ensure_meta_index()
+            metas = self.ledger().meta_by_rels([p.rel for p in self.photos])
+            kind = library.normalize_media_filter(media)
+            photos = library.filter_media(self.photos, kind)
+            matched = []
+            for photo in photos:
+                meta = metas.get(photo.rel) or {}
+                if (meta.get(facet_key) or default_map[facet_key]) == value_text:
+                    matched.append((photo, meta))
+            total = len(matched)
+            # 前端虚拟图库一次拉完当前维度（无分页加载按钮）；默认最多 500，仍支持 offset/limit
+            offset_i, limit_i = library._clamp_page(total, offset, limit or 500)
+            page = matched[offset_i:offset_i + limit_i]
+            return {
+                "ok": True,
+                "facet": facet_key,
+                "value": value_text,
+                "media": kind,
+                "total": total,
+                "offset": offset_i,
+                "limit": limit_i,
+                "has_more": offset_i + len(page) < total,
+                "photos": [library.photo_meta_dict(photo, meta) for photo, meta in page],
+            }
 
 
     def save_settings(self, payload: dict) -> dict:
@@ -1676,13 +2906,41 @@ class AppState:
             raise ApiError("设置必须是对象")
         cleanup_requested = bool(payload.get("cleanup"))
         with self.lock:
+            old_autostart = bool(self.config.get("autostart", False))
+            old_background = bool(self.config.get("background_startup", False))
+            new_autostart = (bool(payload.get("autostart"))
+                             if "autostart" in payload else old_autostart)
+            new_background = (bool(payload.get("background_startup"))
+                              if "background_startup" in payload else old_background)
+            # 开机自启/后台静默启动先改启动项，失败则保持原配置并如实报错
+            if "autostart" in payload or ("background_startup" in payload
+                                          and new_autostart):
+                try:
+                    if new_autostart:
+                        self.startup_manager.set_enabled(True, background=new_background)
+                    else:
+                        self.startup_manager.set_enabled(False)
+                except autostart_mod.StartupError as e:
+                    raise ApiError("设置开机自启失败：%s" % e, 400)
+                except Exception as e:                          # noqa: BLE001
+                    raise ApiError("设置开机自启失败：%s: %s" % (type(e).__name__, e), 500)
             try:
                 self.config.update_settings(
                     retention_days=payload.get("retention_days") if "retention_days" in payload else None,
                     page_size=payload.get("page_size") if "page_size" in payload else None,
                     thumb_width=payload.get("thumb_width") if "thumb_width" in payload else None,
+                    autostart=new_autostart,
+                    background_startup=new_background,
                 )
             except config_mod.ConfigError as e:
+                # 配置落盘失败：尽量把启动项恢复到改前状态
+                try:
+                    if new_autostart != old_autostart:
+                        self.startup_manager.set_enabled(old_autostart, background=old_background)
+                    elif new_autostart and new_background != old_background:
+                        self.startup_manager.set_enabled(True, background=old_background)
+                except Exception:                               # noqa: BLE001
+                    pass
                 raise ApiError(str(e))
             if "categories" in payload:
                 self.save_categories(payload.get("categories"))
@@ -1692,7 +2950,8 @@ class AppState:
             if cleanup_requested and self.root is not None:
                 cleanup = self._purge_expired()
             return {"settings": self.config.settings(), "cleanup": cleanup,
-                    "expired": self._trash_expired()}
+                    "expired": self._trash_expired(),
+                    "startup": self.startup_status()}
 
     def preview_expired(self, raw_days) -> dict:
         """按“假如保留 N 天”算到期张数，只读，供界面确认弹窗使用。"""
@@ -1982,6 +3241,319 @@ def thumb_payload(state: AppState, src: Path, width: int):
     return b"", "application/octet-stream", "missing"
 
 
+# --------------------------------------------------------------------------- 备份上传解析（raw / multipart）
+def decode_header_text(raw) -> str:
+    """请求头文本解码：支持 UTF-8 百分号编码（Android/JS 传中文）与 latin-1 包着的原始 UTF-8。"""
+    if raw is None:
+        return ""
+    text = str(raw).strip()
+    if not text:
+        return ""
+    if "%" in text:
+        try:
+            return urllib.parse.unquote(text, encoding="utf-8", errors="strict")
+        except Exception:                                       # noqa: BLE001
+            pass
+    try:
+        return text.encode("latin-1").decode("utf-8")
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        return text
+
+
+def parse_client_mtime(raw):
+    """解析客户端 mtime（秒或毫秒都兼容），非法/非正数返回 None。"""
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        val = float(text)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val) or val <= 0:
+        return None
+    if val > 1e11:                       # 毫秒时间戳（13 位）→ 秒
+        val = val / 1000.0
+    if val > 4102444800.0:               # 超过 2100 年视为非法
+        return None
+    return val
+
+
+class _BoundedBodyReader:
+    """按 Content-Length 限制读取请求体，绝不多读到下一条 keep-alive 请求。"""
+
+    def __init__(self, rfile, length):
+        self.rfile = rfile
+        self.remaining = int(length)
+
+    def read(self, size):
+        if self.remaining <= 0 or size <= 0:
+            return b""
+        chunk = self.rfile.read(min(int(size), self.remaining))
+        if not chunk:
+            raise OSError("上传中断（客户端提前断开）")
+        self.remaining -= len(chunk)
+        return chunk
+
+    def drain(self, limit=None):
+        total = 0
+        while self.remaining > 0:
+            n = min(64 * 1024, self.remaining)
+            try:
+                chunk = self.rfile.read(n)
+            except OSError:
+                break
+            if not chunk:
+                break
+            self.remaining -= len(chunk)
+            total += len(chunk)
+            if limit is not None and total > limit:
+                break
+        return total
+
+
+def _parse_multipart_disposition(header: str):
+    """解析 `Content-Disposition: form-data; name="..."; filename="..."`。"""
+    text = str(header or "")
+    main = text.split(";", 1)[0].strip().lower()
+    params = {}
+    pattern = re.compile(r'([\w*-]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^;]*))')
+    for match in pattern.finditer(text):
+        key = match.group(1).lower()
+        if match.group(2) is not None:
+            value = re.sub(r"\\(.)", r"\1", match.group(2))
+        else:
+            value = (match.group(3) or "").strip()
+        params[key] = value
+    if "filename*" in params:
+        raw = params["filename*"]
+        if "''" in raw:
+            charset, _, encoded = raw.partition("''")
+            try:
+                params["filename"] = urllib.parse.unquote(
+                    encoded, encoding=charset or "utf-8", errors="replace")
+            except Exception:                                   # noqa: BLE001
+                params["filename"] = encoded
+        else:
+            params["filename"] = raw
+    return main, params
+
+
+class _FilePartSink:
+    def __init__(self, path: Path, max_bytes: int):
+        self.path = Path(path)
+        self.max_bytes = int(max_bytes)
+        self.hasher = hashlib.sha256()
+        self.size = 0
+        self._fh = open(self.path, "wb")
+
+    def write(self, data: bytes):
+        if not data:
+            return
+        if self.size + len(data) > self.max_bytes:
+            raise _UploadTooLarge()
+        self._fh.write(data)
+        self.hasher.update(data)
+        self.size += len(data)
+
+    def close(self):
+        try:
+            self._fh.close()
+        except Exception:                                       # noqa: BLE001
+            pass
+
+    def abort(self):
+        self.close()
+        try:
+            if self.path.exists():
+                self.path.unlink()
+        except OSError:
+            pass
+
+    def hexdigest(self):
+        return self.hasher.hexdigest()
+
+
+class _BytesPartSink:
+    def __init__(self, max_bytes: int):
+        self.data = bytearray()
+        self.max_bytes = int(max_bytes)
+
+    def write(self, data: bytes):
+        if not data:
+            return
+        if len(self.data) + len(data) > self.max_bytes:
+            raise _MultipartError("multipart 表单字段过大")
+        self.data += data
+
+
+class _MultipartReader:
+    """流式 multipart 解析：边读边定位 `\\r\\n--boundary`，不把整包读进内存。"""
+
+    def __init__(self, body_reader: _BoundedBodyReader, boundary: bytes):
+        self.body = body_reader
+        self.boundary = boundary
+        self.delimiter = b"\r\n--" + boundary
+        self.buf = bytearray()
+        self.eof = False
+
+    def _fill(self, want=1):
+        while len(self.buf) < want and not self.eof:
+            chunk = self.body.read(64 * 1024)
+            if not chunk:
+                self.eof = True
+                break
+            self.buf += chunk
+
+    def readline(self, limit=16384):
+        while True:
+            idx = self.buf.find(b"\n")
+            if idx >= 0:
+                if idx + 1 > limit:
+                    raise _MultipartError("multipart 行过长")
+                line = bytes(self.buf[:idx + 1])
+                del self.buf[:idx + 1]
+                return line
+            if len(self.buf) > limit:
+                raise _MultipartError("multipart 行过长")
+            if self.eof:
+                if not self.buf:
+                    return b""
+                line = bytes(self.buf)
+                self.buf.clear()
+                return line
+            self._fill(len(self.buf) + 1)
+
+    def read_body_to(self, sink) -> bool:
+        """把当前分段内容写入 sink，直到遇到边界；返回 True=最后一段，False=还有下一段。"""
+        while True:
+            idx = self.buf.find(self.delimiter)
+            if idx >= 0:
+                chunk = bytes(self.buf[:idx])
+                if chunk:
+                    sink.write(chunk)
+                del self.buf[:idx + len(self.delimiter)]
+                self._fill(2)
+                if len(self.buf) < 2:
+                    raise _MultipartError("multipart 结束边界截断")
+                suffix = bytes(self.buf[:2])
+                if suffix == b"--":
+                    del self.buf[:2]
+                    if self.buf[:2] == b"\r\n":
+                        del self.buf[:2]
+                    return True
+                if suffix == b"\r\n":
+                    del self.buf[:2]
+                    return False
+                raise _MultipartError("multipart 边界后缀非法")
+            keep = len(self.delimiter) - 1
+            if len(self.buf) > keep:
+                flush_len = len(self.buf) - keep
+                sink.write(bytes(self.buf[:flush_len]))
+                del self.buf[:flush_len]
+            if self.eof:
+                raise _MultipartError("multipart 缺少结束边界")
+            self._fill(len(self.buf) + 64 * 1024)
+            if not self.buf:
+                raise _MultipartError("multipart 请求体截断")
+
+
+def parse_multipart_upload(body_reader: _BoundedBodyReader, content_type: str,
+                           tmp_dir: Path, max_file_bytes: int, created_paths=None):
+    """解析 multipart/form-data 单文件上传，返回 (fields, file_info, boundary)。
+
+    created_paths: 可选列表；每落盘一个临时文件就追加进去，供调用方 try...finally 清理
+    （第二文件段 / 表单超限等中途抛 _MultipartError 时也不会漏删已落盘的临时文件）。
+    """
+    match = re.search(r'boundary=(?:"([^"]+)"|([^;\s]+))', content_type, re.IGNORECASE)
+    if not match:
+        raise _MultipartError("缺少 boundary")
+    boundary_text = match.group(1) or match.group(2) or ""
+    if (not boundary_text or len(boundary_text) > 70
+            or any(ord(ch) < 32 or ord(ch) > 126 for ch in boundary_text)):
+        raise _MultipartError("boundary 非法")
+    boundary = boundary_text.encode("ascii")
+    reader = _MultipartReader(body_reader, boundary)
+    preamble = 0
+    while True:
+        line = reader.readline(8192)
+        if not line:
+            raise _MultipartError("请求体为空")
+        stripped = line.rstrip(b"\r\n")
+        if stripped == b"--" + boundary:
+            break
+        if stripped == b"--" + boundary + b"--":
+            raise _MultipartError("没有文件内容")
+        preamble += len(line)
+        if preamble > 64 * 1024:
+            raise _MultipartError("起始边界缺失")
+    fields = {}
+    file_info = None
+    while True:
+        headers = {}
+        header_bytes = 0
+        while True:
+            line = reader.readline(16384)
+            if not line:
+                raise _MultipartError("分段头截断")
+            header_bytes += len(line)
+            if header_bytes > 32 * 1024:
+                raise _MultipartError("分段头过大")
+            if line in (b"\r\n", b"\n"):
+                break
+            text = line.decode("utf-8", "replace").rstrip("\r\n")
+            if ":" not in text:
+                continue
+            key, value = text.split(":", 1)
+            headers[key.strip().lower()] = value.strip()
+        _kind, params = _parse_multipart_disposition(headers.get("content-disposition", ""))
+        field_name = params.get("name", "")
+        filename = params.get("filename")
+        is_file_part = (filename is not None) or field_name in ("file", "photo", "media", "upload")
+        if is_file_part:
+            if file_info is not None:
+                raise _MultipartError("一次只能上传一个文件")
+            part_name = filename if filename is not None else (field_name or "upload")
+            suffix = Path(str(part_name).replace("\\", "/")).suffix.lower()
+            if not suffix or not library.is_media_name("x" + suffix):
+                suffix = ".part"
+            tmp_path = Path(tmp_dir) / (secrets.token_hex(12) + suffix)
+            if created_paths is not None:
+                created_paths.append(tmp_path)
+            sink = _FilePartSink(tmp_path, max_file_bytes)
+            try:
+                done = reader.read_body_to(sink)
+            except Exception:
+                sink.abort()
+                raise
+            sink.close()
+            file_info = {
+                "path": tmp_path,
+                "filename": str(part_name),
+                "field": field_name,
+                "size": sink.size,
+                "sha256": sink.hexdigest(),
+                "content_type": headers.get("content-type", ""),
+            }
+        else:
+            sink = _BytesPartSink(MULTIPART_FIELD_LIMIT)
+            try:
+                done = reader.read_body_to(sink)
+            except Exception:
+                raise
+            fields[field_name] = bytes(sink.data).decode("utf-8", "replace")
+        if done:
+            break
+    try:
+        body_reader.drain(limit=1024 * 1024)
+    except Exception:                                           # noqa: BLE001
+        pass
+    if file_info is None:
+        raise _MultipartError("缺少文件字段")
+    return fields, file_info, boundary
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "PhotoSorter/1.0"
     protocol_version = "HTTP/1.1"
@@ -2035,54 +3607,8 @@ class Handler(BaseHTTPRequestHandler):
         host = str(self.headers.get("Host") or "").strip()
         return origin in ("http://%s" % host, "https://%s" % host)
 
-    def _rebuild_mobile_host(self):
-        """按当前配置重建手机 P2P 宿主（改密码 / 切换信标模式后立即生效）。"""
-        state = self.app
-        httpd = self.server
-        identity = self._mobile_identity()
-        lan = self.lan
-        if identity is not None and lan is not None and getattr(lan, "enabled", False):
-            lan.pin = identity.pin
-        old = getattr(httpd, "p2p_host", None)
-        if old is not None:
-            try:
-                old.stop()
-            except Exception:                                   # noqa: BLE001
-                pass
-        old_pb = getattr(httpd, "public_bridge", None)
-        if old_pb is not None:
-            try:
-                old_pb.stop()
-            except Exception:                                   # noqa: BLE001
-                pass
-            httpd.public_bridge = None
-        mode = state.config.mobile_signal_mode()
-        custom_url = state.config.mobile_signal_custom_url()
-        if mode == "custom" and custom_url:
-            bridge_url = custom_url
-        else:
-            mode = "public"
-            fb = public_signal.PublicBridge(log=state.log)
-            fb.start()
-            httpd.public_bridge = fb
-            bridge_url = "http://127.0.0.1:%d" % int(httpd.server_address[1])
-        host = p2p_host.P2PHost(
-            int(httpd.server_address[1]), bridge_url,
-            lan=lan if (lan is not None and getattr(lan, "enabled", False)) else None,
-            pin=(identity.pin if identity is not None else None),
-            identity=identity,
-            app_home=state.app_home, edge_path=os.environ.get("P2P_EDGE_PATH", ""),
-            log=state.log)
-        host.signal_mode = mode
-        host.custom_bridge_url = custom_url if mode == "custom" else ""
-        host.extra_ice_servers = build_turn_ice_servers(state.config)
-        httpd.p2p_host = host
-        httpd.signal_mode = mode
-        host.start()
-        return host
-
     def _mobile_identity(self):
-        """懒加载持久身份（配对码 / host_secret / 连接密码），落在 app_home 的 mobile_identity.json。"""
+        """懒加载持久身份（配对码 / host_secret / PIN），落在 app_home 的 mobile_identity.json。"""
         state = self.app
         identity = getattr(state, "mobile_identity", None)
         if identity is None:
@@ -2096,8 +3622,36 @@ class Handler(BaseHTTPRequestHandler):
                 pass
         return identity
 
+    def _set_mobile_pin(self, pin_value="", *, randomize: bool = False) -> str:
+        """设置/随机更换手机连接 6 位 PIN：落盘 mobile_identity.json 并同步 LAN/P2P/原生 UDP/APK。"""
+        identity = self._mobile_identity()
+        if identity is None:
+            raise ApiError("手机连接身份不可用，无法设置 PIN", 500)
+        try:
+            if randomize:
+                new_pin = identity.reset_pin()
+            else:
+                new_pin = identity.set_pin(pin_value)
+        except ValueError as exc:
+            raise ApiError(str(exc), 400)
+        lan = self.lan
+        if lan is not None:
+            try:
+                lan.set_pin(new_pin)
+            except ValueError as exc:
+                raise ApiError(str(exc), 400)
+        p2p = self.p2p
+        if p2p is not None:
+            setter = getattr(p2p, "set_pin", None)
+            if callable(setter):
+                try:
+                    setter(new_pin)
+                except Exception as exc:                        # noqa: BLE001
+                    self.app.warn("同步 P2P/UDP 隧道新 PIN 失败：%s" % exc)
+        return new_pin
+
     def _apk_bearer_write_allowed(self) -> bool:
-        """--lan 下仅放行 APK Origin + 有效 Bearer 的 POST /api/trash（Bearer 头本身防 CSRF）。"""
+        """--lan 下仅放行 APK Origin + 有效 Bearer 的手机整理白名单 POST（Bearer 头本身防 CSRF）。"""
         lan = self.lan
         if lan is None or not getattr(lan, "enabled", False):
             return False
@@ -2107,7 +3661,8 @@ class Handler(BaseHTTPRequestHandler):
         if lan.verify_bearer(self.headers) is None:
             return False
         path = urllib.parse.urlsplit(self.path).path
-        return (self.command or "").upper() == "POST" and path == "/api/trash"
+        return (self.command or "").upper() == "POST" \
+            and path in p2p_host.MOBILE_WRITE_PATHS
 
     def end_headers(self):
         try:
@@ -2117,7 +3672,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Vary", "Origin")
                 self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
                 self.send_header("Access-Control-Allow-Headers",
-                                 "Content-Type, Authorization, X-PhotoSorter, Range")
+                                 "Content-Type, Authorization, X-PhotoSorter, Range, "
+                                 "X-PS-Sha256, X-PS-Filename, X-PS-Source, X-PS-Device, X-PS-Mtime")
                 self.send_header(
                     "Access-Control-Expose-Headers",
                     "Content-Type, Content-Length, Content-Range, Accept-Ranges, "
@@ -2148,7 +3704,7 @@ class Handler(BaseHTTPRequestHandler):
         self._send(code, json.dumps(obj, ensure_ascii=False).encode("utf-8"), extra=extra)
 
     def _err(self, msg, code=400, extra=None):
-        payload = {"ok": False, "error": str(msg)}
+        payload = {"ok": False, "error": sanitize_error_text(msg)}
         payload.update(extra or {})
         self._json(payload, code)
 
@@ -2175,25 +3731,50 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError("请求体必须是 JSON 对象")
         return data
 
-    def _drain_request_body(self, limit: int = 256 * 1024) -> None:
-        """提前拒绝（401/403）且要关连接时，有上限地读掉已发送请求体，避免客户端仍在写时
-        收到 TCP RST 吞掉响应（Windows 偶发 ConnectionAbortedError）。"""
+    def _drain_rejected_body(self) -> None:
+        """401/403 早拒并关连接前，有界排空 ≤256KB 的小请求体。
+
+        Windows 上服务端未读完 POST body 就直接 close socket 会发 RST，
+        客户端（http.client / fetch）常收到 ConnectionAbortedError [WinError 10053]
+        并吞掉已经写出的 401/403 JSON；先把小 body 读掉再优雅关闭即可稳定拿到响应。
+        超过上限/非法 Content-Length 不排空（沿用直接关闭）；加短超时避免慢速连接挂死线程。
+        """
         try:
-            length = int(self.headers.get("Content-Length") or 0)
+            raw_len = self.headers.get("Content-Length")
+        except Exception:                                  # noqa: BLE001
+            raw_len = None
+        if not raw_len:
+            return
+        try:
+            length = int(raw_len)
         except (TypeError, ValueError):
             return
-        remaining = min(max(0, length), limit)
-        while remaining > 0:
+        if length <= 0 or length > REJECT_DRAIN_LIMIT:
+            return
+        conn = getattr(self, "connection", None)
+        old_timeout = None
+        try:
+            if conn is not None:
+                old_timeout = conn.gettimeout()
+                if old_timeout is None or old_timeout > 1.0:
+                    conn.settimeout(1.0)
+            remaining = length
+            while remaining > 0:
+                chunk = self.rfile.read(min(remaining, 64 * 1024))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+        except Exception:                                  # noqa: BLE001
+            pass
+        finally:
             try:
-                chunk = self.rfile.read(min(65536, remaining))
-            except OSError:
-                break
-            if not chunk:
-                break
-            remaining -= len(chunk)
+                if conn is not None:
+                    conn.settimeout(old_timeout)
+            except Exception:                              # noqa: BLE001
+                pass
 
     def _write_allowed(self) -> bool:
-        """写操作防跨站：自定义头 + 同源 Origin；--lan 下仅额外放行 APK 的 POST /api/trash。"""
+        """写操作防跨站：自定义头 + 同源 Origin；--lan 下额外放行 APK 已鉴权手机整理白名单。"""
         origin = str(self.headers.get("Origin") or "").strip()
         if origin and not self._is_same_origin(origin) and self._apk_bearer_write_allowed():
             return True
@@ -2204,6 +3785,93 @@ class Handler(BaseHTTPRequestHandler):
             self._err("跨站请求被拒绝（Origin=%s）" % origin, 403)
             return False
         return True
+
+    # ------------------------------------------------------------ 手机版 APK 本地缓存 / 局域网直传
+    def _handle_apk_info(self):
+        state = self.app
+        apk = find_mobile_apk(state.app_home)
+        payload = {
+            "ok": True,
+            "available": False,
+            "lan_download_urls": apk_lan_download_urls(self.lan),
+            "github_url": APK_GITHUB_URL,
+        }
+        if apk is not None:
+            try:
+                size = int(apk.stat().st_size)
+                sha = _file_sha256(apk)
+            except OSError:
+                return self._json(payload)
+            if size > 0:
+                payload.update({
+                    "available": True,
+                    "size": size,
+                    "sha256": sha,
+                    "url": APK_DOWNLOAD_PATH,
+                })
+        return self._json(payload)
+
+    def _handle_apk_download(self):
+        apk = find_mobile_apk(self.app.app_home)
+        if apk is None:
+            return self._err(
+                "本机还没有安卓安装包 %s，请先在电脑端下载或从 GitHub Release 获取"
+                % APK_FILENAME, 404)
+        fh = None
+        try:
+            fh = open(apk, "rb")
+            st = os.fstat(fh.fileno())
+            total = int(st.st_size)
+        except OSError as e:
+            if fh is not None:
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+            return self._err("安装包读不到：%s" % e, 404)
+        if total <= 0:
+            try:
+                fh.close()
+            except OSError:
+                pass
+            return self._err("安装包文件为空：%s" % APK_FILENAME, 404)
+        try:
+            with fh:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/vnd.android.package-archive")
+                self.send_header("Content-Length", str(total))
+                self.send_header("Content-Disposition",
+                                 'attachment; filename="%s"' % APK_FILENAME)
+                self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Referrer-Policy", "no-referrer")
+                self.end_headers()
+                if self.command == "HEAD":
+                    return
+                while True:
+                    chunk = fh.read(64 * 1024)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            self.close_connection = True
+        return None
+
+    def _handle_apk_fetch(self):
+        # 只允许本机回环：用户在电脑端点击「下载手机版」时由电脑代下，再经局域网 /api/apk/download 推给手机
+        if not lan_access.is_loopback_ip(self.client_address[0]):
+            return self._err("仅限本机电脑端触发 APK 下载（手机请在局域网内直接下载安装包）", 403)
+        if not _APK_FETCH_LOCK.acquire(blocking=False):
+            return self._err("正在从 GitHub 下载安装包，请稍候再试", 409)
+        try:
+            result = fetch_mobile_apk(self.app.app_home)
+        except ApkFetchError as e:
+            return self._err(str(e), e.status)
+        except Exception as e:                                  # noqa: BLE001
+            return self._err("下载安装包失败：%s: %s" % (type(e).__name__, e), 502)
+        finally:
+            _APK_FETCH_LOCK.release()
+        return self._json(result)
 
     def _handle_feed_upload(self):
         """浏览器拖拽/选择上传的原始字节：查 Host/头/Origin 后落临时文件再安全入库。"""
@@ -2254,7 +3922,12 @@ class Handler(BaseHTTPRequestHandler):
                         raise OSError("上传中断（客户端提前断开）")
                     f.write(chunk)
                     remaining -= len(chunk)
-            result = state.feed_upload(tmp, name, mtime, rel_dirs, refresh=refresh)
+            gallery = (str(q.get("gallery") or "").strip().lower() in ("1", "true", "yes")
+                       or str(q.get("mode") or "").strip().lower() in ("gallery", "library"))
+            result = state.feed_upload(
+                tmp, name, mtime, rel_dirs, refresh=refresh,
+                target=str(q.get("target") or ""), source=str(q.get("source") or ""),
+                gallery=gallery)
             payload = {"ok": True, **result}
             if refresh:
                 payload["state"] = state.state_payload()
@@ -2269,6 +3942,189 @@ class Handler(BaseHTTPRequestHandler):
             except OSError:
                 pass
 
+    def _upload_error(self, msg, code=400):
+        """备份上传错误：小 body 先有界排空再关连接，避免 Windows RST 吞掉错误 JSON。"""
+        self._drain_rejected_body()
+        self.close_connection = True
+        return self._err(msg, code)
+
+    def _handle_backup_upload(self):
+        """手机备份上传：支持 raw body + X-PS-* 头 或 multipart/form-data，流式落盘并重算 sha256。"""
+        state = self.app
+        ctype = str(self.headers.get("Content-Type") or "").strip()
+        is_multipart = ctype.lower().startswith("multipart/form-data")
+        te = str(self.headers.get("Transfer-Encoding") or "").strip().lower()
+        if te and te != "identity":
+            return self._upload_error("不支持分块传输编码，请提供 Content-Length", 411)
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return self._upload_error("Content-Length 非法")
+        if n <= 0:
+            return self._upload_error("上传内容为空")
+        if n > MAX_BACKUP_UPLOAD:
+            self.close_connection = True
+            return self._err("单个备份文件超过 %d MB 上限"
+                             % (MAX_BACKUP_UPLOAD // 1024 // 1024), 413)
+        header_sha = decode_header_text(self.headers.get("X-PS-Sha256")).strip()
+        header_name = decode_header_text(self.headers.get("X-PS-Filename")).strip()
+        header_source = decode_header_text(self.headers.get("X-PS-Source")).strip()
+        header_device = decode_header_text(self.headers.get("X-PS-Device")).strip()
+        header_mtime = decode_header_text(self.headers.get("X-PS-Mtime")).strip()
+        tmp_dir = state.app_home / "tmp-backup"
+        try:
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            return self._upload_error("上传临时目录建不了：%s" % e, 500)
+        tmp_path = None
+        created_tmp_paths = []
+
+        def cleanup_tmp_files():
+            cleanup_candidates = list(created_tmp_paths)
+            if tmp_path is not None:
+                cleanup_candidates.append(tmp_path)
+            seen_paths = set()
+            for raw_path in cleanup_candidates:
+                try:
+                    p = Path(raw_path)
+                except (TypeError, ValueError):
+                    continue
+                key = str(p)
+                if key in seen_paths:
+                    continue
+                seen_paths.add(key)
+                try:
+                    if p.exists():
+                        p.unlink()
+                except OSError:
+                    pass
+
+        try:
+            if ctype.lower().startswith("application/json"):
+                # 兼容旧/降级前端：{name, sha256, album, data(base64)}；仍由服务端重算 sha256 入库
+                if n > MAX_BACKUP_JSON_UPLOAD:
+                    return self._upload_error(
+                        "JSON 上传体超过 %d MB 上限"
+                        % (MAX_BACKUP_JSON_UPLOAD // 1024 // 1024), 413)
+                raw = b""
+                while len(raw) < n:
+                    chunk = self.rfile.read(min(64 * 1024, n - len(raw)))
+                    if not chunk:
+                        raise OSError("上传中断（客户端提前断开）")
+                    raw += chunk
+                try:
+                    obj = json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as e:
+                    return self._err("请求体不是合法 JSON：%s" % e, 400)
+                if not isinstance(obj, dict):
+                    return self._err("请求体必须是 JSON 对象", 400)
+                data_b64 = str(obj.get("data") or "").strip()
+                if data_b64.startswith("data:") and "," in data_b64:
+                    data_b64 = data_b64.split(",", 1)[1]
+                if not data_b64:
+                    return self._err("JSON 上传缺少 data(base64)", 400)
+                try:
+                    decoded = base64.b64decode(data_b64, validate=True)
+                except Exception:                               # noqa: BLE001
+                    return self._err("data 不是合法 base64", 400)
+                if not decoded:
+                    return self._err("上传内容为空", 400)
+                if len(decoded) > MAX_BACKUP_UPLOAD:
+                    self.close_connection = True
+                    return self._err("单个备份文件超过 %d MB 上限"
+                                     % (MAX_BACKUP_UPLOAD // 1024 // 1024), 413)
+                filename = (header_name or str(obj.get("name") or "")
+                            or str(obj.get("filename") or ""))
+                source = (header_source or str(obj.get("source") or "")
+                          or str(obj.get("album") or ""))
+                device = (header_device or str(obj.get("device") or "")
+                          or str(obj.get("device_model") or ""))
+                mtime_raw = header_mtime or obj.get("mtime") or ""
+                claimed = header_sha or str(obj.get("sha256") or "")
+                try:
+                    safe_name = library.safe_upload_filename(filename)
+                except library.InvalidNameError as e:
+                    return self._err(str(e), 400)
+                tmp_path = tmp_dir / (secrets.token_hex(12)
+                                      + (Path(safe_name).suffix.lower() or ".bin"))
+                with open(tmp_path, "wb") as f:
+                    f.write(decoded)
+                computed = hashlib.sha256(decoded).hexdigest()
+            elif is_multipart:
+                body_reader = _BoundedBodyReader(self.rfile, n)
+                fields, file_info, _boundary = parse_multipart_upload(
+                    body_reader, ctype, tmp_dir, MAX_BACKUP_UPLOAD,
+                    created_paths=created_tmp_paths)
+                if body_reader.remaining > 0:
+                    # 尾部 epilogue 超出排空上限：不复用连接，防串包
+                    self.close_connection = True
+                tmp_path = file_info["path"]
+                computed = file_info["sha256"]
+                filename = (header_name or file_info.get("filename")
+                            or fields.get("filename") or fields.get("name") or "")
+                source = header_source or fields.get("source") or fields.get("album") or ""
+                device = (header_device or fields.get("device")
+                          or fields.get("device_model") or "")
+                mtime_raw = header_mtime or fields.get("mtime") or ""
+                claimed = header_sha or fields.get("sha256") or ""
+                # 若 X-PS-Filename 头覆盖了 multipart 文件名，临时文件后缀需与最终文件名一致
+                try:
+                    want_suffix = Path(library.safe_upload_filename(filename)).suffix.lower()
+                    if tmp_path is not None and want_suffix and tmp_path.suffix.lower() != want_suffix:
+                        renamed_tmp = tmp_path.with_name(tmp_path.stem + want_suffix)
+                        os.replace(tmp_path, renamed_tmp)
+                        tmp_path = renamed_tmp
+                except library.PhotoSorterError:
+                    pass
+            else:
+                filename = header_name or decode_header_text(
+                    self._query().get("name") or "").strip()
+                if not filename:
+                    return self._upload_error("缺少文件名（X-PS-Filename）")
+                try:
+                    early_safe = library.safe_upload_filename(filename)
+                except library.InvalidNameError as e:
+                    return self._upload_error(str(e), 400)
+                suffix = Path(early_safe).suffix.lower() or ".bin"
+                tmp_path = tmp_dir / (secrets.token_hex(12) + suffix)
+                hasher = hashlib.sha256()
+                written = 0
+                with open(tmp_path, "wb") as f:
+                    while written < n:
+                        chunk = self.rfile.read(min(64 * 1024, n - written))
+                        if not chunk:
+                            raise OSError("上传中断（客户端提前断开）")
+                        f.write(chunk)
+                        hasher.update(chunk)
+                        written += len(chunk)
+                computed = hasher.hexdigest()
+                source = header_source
+                device = header_device
+                mtime_raw = header_mtime
+                claimed = header_sha
+            mtime = parse_client_mtime(mtime_raw)
+            payload = state.backup_upload(
+                tmp_path, computed, claimed_sha256=claimed, filename=filename,
+                source=source, device=device, mtime=mtime)
+            cleanup_tmp_files()
+            return self._json(payload)
+        except _UploadTooLarge:
+            cleanup_tmp_files()
+            self.close_connection = True
+            return self._err("单个备份文件超过 %d MB 上限"
+                             % (MAX_BACKUP_UPLOAD // 1024 // 1024), 413)
+        except _MultipartError as e:
+            cleanup_tmp_files()
+            self.close_connection = True
+            return self._err("multipart 解析失败：%s" % e, 400)
+        except library.PhotoSorterError:
+            raise
+        except OSError as e:
+            cleanup_tmp_files()
+            self.close_connection = True
+            return self._err("上传失败：%s" % e, 400)
+        finally:
+            cleanup_tmp_files()
 
     # ------------------------------------------------------------ 静态资源
     def _static(self, path):
@@ -2277,7 +4133,7 @@ class Handler(BaseHTTPRequestHandler):
             rel = "connect.html"
         elif rel in ("webrtc-host.html", "webrtc-host.js"):
             rel = rel.replace("-", "_")
-        base = static_dir().resolve()
+        base = STATIC_DIR.resolve()
         p = (base / rel).resolve()
         try:
             p.relative_to(base)
@@ -2294,7 +4150,7 @@ class Handler(BaseHTTPRequestHandler):
         except OSError as e:
             return self._send(500, ("读取静态文件失败：%s" % e).encode("utf-8"),
                               "text/plain; charset=utf-8")
-        ctype = _mimetypes.guess_type(str(p))[0] or "application/octet-stream"
+        ctype = content_type_for(p)
         if ctype.startswith("text/") or ctype in ("application/javascript", "application/json",
                                                    "image/svg+xml"):
             ctype += "; charset=utf-8"
@@ -2303,7 +4159,9 @@ class Handler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------ 图片 / 视频
     def _serve_file(self):
         state = self.app
-        token = self._query().get("id", "")
+        q = self._query()
+        token = q.get("id", "")
+        download = str(q.get("download", "")).strip().lower() in ("1", "true", "yes")
         try:
             src = library.decode_photo_id(token, state.require_root())
         except library.PhotoSorterError as e:
@@ -2348,7 +4206,15 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, total))
         self.send_header("Cache-Control", "private, max-age=120")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Content-Disposition", "inline; filename*=UTF-8''%s" % quoted)
+        if download:
+            ascii_name = src.name.encode("ascii", "ignore").decode("ascii").replace('"', "")
+            if not ascii_name or not Path(ascii_name).suffix:
+                ascii_name = "photo" + (src.suffix.lower() or ".bin")
+            self.send_header(
+                "Content-Disposition",
+                "attachment; filename=\"%s\"; filename*=UTF-8''%s" % (ascii_name, quoted))
+        else:
+            self.send_header("Content-Disposition", "inline; filename*=UTF-8''%s" % quoted)
         self.end_headers()
         if self.command == "HEAD" or length <= 0:
             return
@@ -2405,6 +4271,9 @@ class Handler(BaseHTTPRequestHandler):
     def _send_thumb_for(self, src: Path, width: int):
         data, ctype, tag = thumb_payload(self.app, src, width)
         if not data:
+            if not src.is_file():
+                # 照片在解码校验后、读图前被并发移动/删除：按不存在返回 404，不报 500
+                return self._err("图片不存在（可能已被移动或删除）", 404)
             return self._err("缩略图生成失败", 500)
         self.send_response(200)
         self.send_header("Content-Type", ctype)
@@ -2527,12 +4396,10 @@ class Handler(BaseHTTPRequestHandler):
     def _handle_get(self, path: str):
         state = self.app
         q = self._query()
-        if path.startswith("/bridge/"):
-            pb = getattr(self.server, "public_bridge", None)
-            if pb is None:
-                return self._err("公共信标未启用（当前为自定义信标模式或未开启手机连接）", 404)
-            code_status, payload = pb.http_get(path, q, self.headers)
-            return self._json(payload, code_status)
+        if path == "/api/apk/download":
+            return self._handle_apk_download()
+        if path == "/api/apk/info":
+            return self._handle_apk_info()
         if path in ("/api/health", "/api/healthz"):
             lan = self.lan
             if (lan is not None and getattr(lan, "enabled", False)
@@ -2549,20 +4416,25 @@ class Handler(BaseHTTPRequestHandler):
                 payload = lan.info_payload()
             else:
                 bridge_url = str(os.environ.get(lan_access.BRIDGE_ENV, "") or "").strip()
+                bridge_url = bridge_url or public_beacon.DEFAULT_BEACON_URL
                 payload = {
                     "ok": True, "lan": False, "enabled": False, "port": None, "pin": "",
                     "addresses": [], "address_urls": [], "allowed_ips": [],
                     "local_hostnames": ["localhost"], "auth_required": True,
                     "bind_mode": "",
                     "bridge": {"configured": bool(bridge_url), "url": bridge_url,
+                               "mode": "ntfy-public" if public_beacon.is_beacon_url(bridge_url)
+                               else "bridge-http",
                                "reachable": None, "active_rooms": None, "last": None},
+                    "has_global_ipv6": bool(lan_access.has_global_ipv6()),
                 }
             p2p = self.p2p
             if p2p is not None:
                 p2p_status = p2p.status_payload()
                 payload["p2p"] = p2p_status
                 if p2p_status.get("enabled") and p2p_status.get("pin"):
-                    payload["pin"] = p2p_status["pin"]
+                    if not payload.get("pin"):
+                        payload["pin"] = p2p_status["pin"]
                     payload["p2p_enabled"] = True
                 bridge = dict(payload.get("bridge") or {})
                 if p2p_status.get("bridge_url"):
@@ -2577,12 +4449,17 @@ class Handler(BaseHTTPRequestHandler):
                                   "reachable": None, "pin": "", "sessions": 0,
                                   "authed_sessions": 0, "host_page_alive": False,
                                   "host_page_ready": False, "last_error": ""}
-            try:
-                turn_urls = state.config.parse_turn_urls(state.config.mobile_turn_urls())
-            except Exception:                                   # noqa: BLE001
-                turn_urls = []
-            payload["turn"] = {"configured": bool(turn_urls), "urls": turn_urls,
-                               "has_secret": bool(state.config.mobile_turn_secret())}
+            # Item 112：把当前配对码也带上（P2P 未启用时手机连接弹层也能显示/复制/生成二维码）
+            p2p_now = payload.get("p2p") if isinstance(payload.get("p2p"), dict) else {}
+            pair_code = str(p2p_now.get("code") or "") if p2p_now.get("enabled") or p2p_now.get("code") else ""
+            if not pair_code:
+                identity = self._mobile_identity()
+                if identity is not None:
+                    pair_code = str(getattr(identity, "pair_code", "") or "")
+            payload["pair_code"] = pair_code
+            payload["pair_code_display"] = lan_access.format_pair_code(pair_code)
+            if "has_global_ipv6" not in payload:
+                payload["has_global_ipv6"] = bool(lan_access.has_global_ipv6())
             return self._json(payload)
         if path == "/api/p2p/status":
             p2p = self.p2p
@@ -2590,9 +4467,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": True, "enabled": False, "readonly": True,
                                    "sessions": 0, "authed_sessions": 0, "pin": "",
                                    "code": "", "bridge_url": "",
+                                   "has_global_ipv6": bool(lan_access.has_global_ipv6()),
                                    "udp_tunnel": {"enabled": False, "port": None,
                                                   "ports": {}, "pubkey_fingerprint": ""}})
-            return self._json(p2p.status_payload())
+            p2p_payload = dict(p2p.status_payload())
+            if "has_global_ipv6" not in p2p_payload:
+                p2p_payload["has_global_ipv6"] = bool(lan_access.has_global_ipv6())
+            return self._json(p2p_payload)
         if path == "/api/p2p/host-config":
             if not lan_access.is_loopback_ip(self.client_address[0]):
                 return self._err("host-config 只允许本机回环访问", 403)
@@ -2602,6 +4483,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(p2p.host_config_payload())
         if path == "/api/state":
             return self._json(state.state_payload())
+        if path == "/api/photo/info":
+            return self._json(state.photo_info(q.get("id", "")))
+        if path == "/api/meta/facets":
+            return self._json(state.meta_facets())
+        if path == "/api/meta/photos":
+            return self._json(state.meta_photos(
+                q.get("facet", ""), q.get("value", ""), q.get("offset", 0),
+                q.get("limit"), media=q.get("media", "all")))
         if path == "/api/timeline":
             return self._json({"ok": True, **state.timeline(
                 q.get("offset", 0), q.get("limit"), media=q.get("media", "all"))})
@@ -2643,6 +4532,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def _handle_post(self, path: str):
         state = self.app
+        # 手机备份上传是原始字节流或 multipart（不是 JSON），必须在 _body_json 之前分流。
+        if path == "/api/backup/upload":
+            if not self._write_allowed():
+                self.close_connection = True
+                return None
+            return self._handle_backup_upload()
         # 投喂上传是原始字节流（不是 JSON），必须在 _body_json 之前分流。
         if path == "/api/feed/upload":
             if not self._write_allowed():
@@ -2675,7 +4570,7 @@ class Handler(BaseHTTPRequestHandler):
                 }, 200, {"Set-Cookie": info["cookie"]})
             payload = {
                 "ok": False,
-                "error": info.get("error", "连接密码不正确"),
+                "error": info.get("error", "PIN 不正确"),
                 "remaining": info.get("remaining", 0),
                 "auth_required": True,
             }
@@ -2686,24 +4581,30 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(payload, info.get("status", 401), extra)
         if not self._write_allowed():
             return None
-        # /bridge/* 写操作放在写权限/同源校验之后：非回环 LAN 未鉴权请求在 _respond 已 401，
-        # 回环宿主页/内部服务需带 X-PhotoSorter 头；防止被局域网/跨站页面当成匿名写接口。
-        if path == "/bridge" or path.startswith("/bridge/"):
-            pb = getattr(self.server, "public_bridge", None)
-            if pb is None:
-                return self._err("公共信标未启用（当前为自定义信标模式或未开启手机连接）", 404)
-            code_status, payload = pb.http_post(path, body if isinstance(body, dict) else {}, self.headers)
-            return self._json(payload, code_status)
-        if path == "/api/lan/logout":
-            lan = self.lan
-            revoked = False
-            if lan is not None:
-                try:
-                    revoked = bool(lan.revoke_headers_token(self.headers))
-                except Exception:                           # noqa: BLE001
-                    revoked = False
-            return self._json({"ok": True, "revoked": revoked}, 200,
-                              {"Set-Cookie": lan_access.LOGOUT_COOKIE})
+        if path == "/api/photo/reveal":
+            if not lan_access.is_loopback_ip(self.client_address[0]):
+                return self._err("打开所在位置只允许本机桌面回环访问", 403)
+            origin = str(self.headers.get("Origin") or "").strip()
+            if origin and not self._is_same_origin(origin):
+                return self._err("跨站请求被拒绝（Origin=%s）" % origin, 403)
+            if not isinstance(body, dict):
+                return self._err("请求体必须是 JSON 对象", 400)
+            return self._json(state.reveal_photo(body.get("id", "")))
+        if path == "/api/lan/pin":
+            # 仅本机回环桌面 + 同源（_write_allowed 已要求 X-PhotoSorter 且 Origin 同源）
+            if not lan_access.is_loopback_ip(self.client_address[0]):
+                return self._err("设置 PIN 只允许本机桌面回环访问", 403)
+            origin = str(self.headers.get("Origin") or "").strip()
+            if origin and not self._is_same_origin(origin):
+                return self._err("跨站请求被拒绝（Origin=%s）" % origin, 403)
+            randomize = body.get("random") is True
+            new_pin = self._set_mobile_pin("" if randomize else body.get("pin", ""),
+                                           randomize=randomize)
+            return self._json({"ok": True, "pin": new_pin})
+        if path == "/api/apk/fetch":
+            return self._handle_apk_fetch()
+        if path == "/api/backup/check":
+            return self._json(state.backup_check(body))
         if path == "/api/p2p/auth":
             p2p = self.p2p
             if p2p is None:
@@ -2737,9 +4638,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._err("刷新桥接登记失败：%s" % e, 502)
         if path == "/api/p2p/start":
             bridge_url = str(body.get("bridge_url") or os.environ.get(
-                lan_access.BRIDGE_ENV, "") or "").strip().rstrip("/")
-            if not bridge_url or not bridge_url.startswith(("http://", "https://")):
-                return self._err("请填写合法的桥接服务地址（http:// 或 https://）", 400)
+                lan_access.BRIDGE_ENV, "") or public_beacon.DEFAULT_BEACON_URL
+            ).strip().rstrip("/")
+            if not bridge_url or not (bridge_url.startswith(("http://", "https://"))
+                                      or public_beacon.is_beacon_url(bridge_url)):
+                return self._err("请填写合法的桥接服务地址（http:// 或 https://；默认已内置公共免费信标）", 400)
             existing = self.p2p
             if existing is not None and existing.enabled:
                 return self._json(existing.status_payload())
@@ -2770,111 +4673,19 @@ class Handler(BaseHTTPRequestHandler):
                 return self._err("重置配对码失败：%s" % e, 502)
             payload["ok"] = True
             return self._json(payload)
-        if path == "/api/p2p/password":
-            identity = self._mobile_identity()
-            if identity is None:
-                return self._err("手机连接身份不可用", 400)
-            try:
-                identity.set_password(body.get("password", ""))
-            except ValueError as e:
-                return self._err(str(e), 400)
-            except OSError as e:
-                return self._err("保存新密码失败：%s" % e, 500)
-            lan = self.lan
-            if lan is not None and getattr(lan, "enabled", False):
-                lan.pin = identity.pin
-            try:
-                host = self._rebuild_mobile_host()
-            except Exception as e:                              # noqa: BLE001
-                return self._err("更新密码后重启手机宿主失败：%s" % e, 500)
-            return self._json({"ok": True, "status": host.status_payload()})
-        if path == "/api/p2p/turn":
-            try:
-                urls_raw = body.get("urls", "")
-                if "secret" in body:
-                    secret_raw = body.get("secret")
-                    if secret_raw is None:
-                        secret_raw = state.config.mobile_turn_secret()
-                else:
-                    secret_raw = state.config.mobile_turn_secret()
-                result = state.config.set_mobile_turn(urls_raw, secret_raw)
-            except Exception as e:                              # noqa: BLE001
-                return self._err(str(e), 400)
-            p2p = self.p2p
-            if p2p is not None:
-                try:
-                    p2p.extra_ice_servers = build_turn_ice_servers(state.config)
-                except Exception:                               # noqa: BLE001
-                    pass
-            return self._json({"ok": True, "turn": result})
-        if path == "/api/p2p/signal-test":
-            raw = str(body.get("bridge_url") or "").strip().rstrip("/")
-            if raw in ("", "public", "public:"):
-                return self._json({"ok": True, "mode": "public", "url": "public",
-                                   "service": "photo-sorter-public-signal"})
-            if not (raw.startswith("http://") or raw.startswith("https://")):
-                return self._err("信标地址必须以 http:// 或 https:// 开头", 400)
-            try:
-                parsed = urllib.parse.urlsplit(raw)
-                if parsed.scheme not in ("http", "https") or not parsed.hostname:
-                    return self._err("信标地址格式非法", 400)
-                port = parsed.port or (443 if parsed.scheme == "https" else 80)
-                infos = socket.getaddrinfo(parsed.hostname, port, type=socket.SOCK_STREAM)
-                for info in infos:
-                    addr_text = str(info[4][0]).split("%")[0]
-                    ip = ipaddress.ip_address(addr_text)
-                    # 防误探测：拒绝链路本地 / 保留 / 组播 / 未指定 / 云元数据地址（含 169.254.0.0/16）
-                    if (ip.is_link_local or ip.is_reserved or ip.is_multicast
-                            or ip.is_unspecified
-                            or addr_text in ("169.254.169.254", "100.100.100.200")):
-                        return self._json({"ok": False, "url": raw,
-                                           "error": "拒绝探测链路本地/保留/元数据地址：%s" % addr_text})
-            except Exception as e:                              # noqa: BLE001
-                return self._json({"ok": False, "url": raw,
-                                   "error": "无法解析信标主机：%s" % e})
-
-            class _NoRedirect(urllib.request.HTTPRedirectHandler):
-                def redirect_request(self, req, fp, code, msg, headers, newurl):
-                    return None
-
-            try:
-                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
-                req = urllib.request.Request(
-                    raw + "/bridge/health",
-                    headers={"Accept": "application/json", "Cache-Control": "no-store"})
-                with opener.open(req, timeout=3.5) as resp:
-                    health = json.loads(resp.read(65536).decode("utf-8", "replace"))
-                return self._json({"ok": True, "url": raw, "health": health})
-            except urllib.error.HTTPError as e:
-                if 300 <= int(e.code) < 400:
-                    return self._json({"ok": False, "url": raw,
-                                       "error": "信标返回重定向（HTTP %d），已拒绝自动跟随" % e.code})
-                return self._json({"ok": False, "url": raw,
-                                   "error": "无法连通信标 %s：HTTP %s" % (raw, e.code)})
-            except Exception as e:                              # noqa: BLE001
-                return self._json({"ok": False, "url": raw, "error": "无法连通信标 %s：%s" % (raw, e)})
-        if path == "/api/p2p/signal-mode":
-            mode = str(body.get("mode") or "public").strip().lower()
-            custom_url = str(body.get("bridge_url") or body.get("custom_url") or "").strip()
-            try:
-                self.app.config.set_mobile_signal(mode, custom_url)
-            except Exception as e:                              # noqa: BLE001
-                return self._err(str(e), 400)
-            try:
-                host = self._rebuild_mobile_host()
-            except Exception as e:                              # noqa: BLE001
-                return self._err("切换信标模式失败：%s" % e, 500)
-            return self._json({"ok": True, "status": host.status_payload()})
         if path == "/api/lan/bridge/register":
             lan = self.lan
             if lan is None or not getattr(lan, "enabled", False):
                 return self._err("未开启局域网模式（请用 --lan 启动）", 400)
             identity = self._mobile_identity()
             try:
+                req_code = body.get("code") or (identity.pair_code if identity else None)
+                if req_code:
+                    req_code = lan_access.normalize_pair_code(req_code)
                 result = lan.register_bridge(
                     bridge_url=body.get("bridge_url") or None,
                     ttl=body.get("ttl"),
-                    code=body.get("code") or (identity.pair_code if identity else None),
+                    code=req_code,
                     secret=identity.host_secret if identity else None,
                 )
             except ValueError as e:
@@ -2895,19 +4706,44 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/categories":
             cats = state.save_categories(body.get("categories"))
             return self._json({"ok": True, "categories": cats, "state": state.state_payload()})
-        if path == "/api/categories/import-last":
-            cats = state.import_last_categories()
-            return self._json({"ok": True, "categories": cats, "state": state.state_payload(),
-                               "targets": state.targets()})
         if path == "/api/slot/remove":
             result = state.remove_slot(body.get("slot") or body.get("hotkey") or "")
             return self._json({"ok": True, **result, "state": state.state_payload()})
-        if path == "/api/category/add":
+        if path in ("/api/category/add", "/api/categories/add"):
+            parent = str(body.get("parent") or "").strip()
+            if path == "/api/categories/add" and parent:
+                # 手机端新建分类 sheet 支持选已有分类作为父级：建子图库（不再静默建成一级分类）
+                result = state.add_subalbum(parent, body.get("name", ""))
+                return self._json({
+                    "ok": True,
+                    "subalbum": result,
+                    "category": {"name": result["name"], "folder": result["rel"]},
+                    "categories": state.categories,
+                    "targets": state.targets(),
+                    "state": state.state_payload(),
+                })
             result = state.add_category(body.get("name", ""), body.get("hotkey"))
             return self._json({"ok": True, **result, "state": state.state_payload()})
+        if path == "/api/mobile/quick-buttons":
+            if "mobile_quick_buttons" in body:
+                raw_buttons = body.get("mobile_quick_buttons")
+            elif "buttons" in body:
+                raw_buttons = body.get("buttons")
+            elif "quick_buttons" in body:
+                raw_buttons = body.get("quick_buttons")
+            else:
+                raise ApiError("缺少 mobile_quick_buttons 数组", 400)
+            buttons = state.set_mobile_quick_buttons(raw_buttons)
+            return self._json({"ok": True, "mobile_quick_buttons": buttons})
         if path == "/api/category/rename":
             result = state.rename_category(
                 body.get("slot") or body.get("hotkey", ""), body.get("name", ""))
+            return self._json({"ok": True, **result, "state": state.state_payload()})
+        if path == "/api/category/cover":
+            folder = body.get("folder", "") or body.get("category", "")
+            photo_ref = body.get("id", "") or body.get("photo", "")
+            rel = body.get("rel", "")
+            result = state.set_category_cover(folder=folder, photo_id=photo_ref, rel=rel)
             return self._json({"ok": True, **result, "state": state.state_payload()})
         if path == "/api/category/delete":
             result = state.delete_category(
@@ -2944,18 +4780,43 @@ class Handler(BaseHTTPRequestHandler):
             result = state.dir_delete(body.get("rel", ""), body.get("mode"))
             return self._json({"ok": True, **result, "state": state.state_payload(),
                                "targets": state.targets()})
-        if path == "/api/feed":
-            result = state.feed(body.get("paths"), body.get("keep_structure"))
+        if path in ("/api/feed", "/api/feed/gallery", "/api/feed/folders"):
+            raw_paths = body.get("paths")
+            if raw_paths is None and body.get("path") is not None:
+                raw_paths = [body.get("path")]
+            mode = ""
+            if path != "/api/feed":
+                mode = "gallery"
+            else:
+                mode = str(body.get("mode") or body.get("feed_mode") or "").strip().lower()
+            if mode in ("gallery", "library", "folders", "into_library"):
+                result = state.import_folders_as_gallery(raw_paths)
+            else:
+                result = state.feed(raw_paths, body.get("keep_structure"))
             return self._json({"ok": True, **result, "state": state.state_payload()})
         if path == "/api/photo/rename":
             result = state.rename_photo(body.get("id", ""), body.get("name", ""))
             return self._json({"ok": True, **result, "state": state.state_payload()})
+        if path == "/api/classify/progress":
+            result = state.set_classify_progress(body)
+            return self._json({"ok": True, **result, "state": state.state_payload()})
         if path == "/api/classify":
             result = state.classify(body.get("id", ""), body.get("hotkey", ""),
                                     body.get("mode", "move"), body.get("target", ""))
-            return self._json({"ok": True, "moved": result,
-                               "counts": state.counts(), "undo_depth": state.undo.depth()})
-        if path == "/api/classify/batch":
+            payload = {"ok": True, "moved": result,
+                       "counts": state.counts(), "undo_depth": state.undo.depth()}
+            if result.get("action"):
+                payload["action"] = result["action"]
+                payload["trashed"] = result.get("trashed") or []
+                payload["errors"] = result.get("errors") or []
+                if result.get("copied") is not None:
+                    payload["copied"] = result.get("copied") or []
+                if result.get("already") is not None:
+                    payload["already"] = result.get("already") or []
+                if result.get("skipped") is not None:
+                    payload["skipped"] = result.get("skipped") or []
+            return self._json(payload)
+        if path in ("/api/classify/batch", "/api/classify-batch"):
             result = state.classify_batch(body.get("ids"), body.get("hotkey", ""),
                                           body.get("mode", "move"), body.get("target", ""))
             return self._json({"ok": True, **result,
@@ -2994,7 +4855,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _respond(self, fn):
         if not self._host_allowed():
-            self.close_connection = True      # 没读 body，不能复用连接
+            self._drain_rejected_body()       # 排空小 body 再关，防 Windows RST 吞 403 JSON
+            self.close_connection = True      # 已排空也不能复用连接
             lan = self.lan
             if lan is not None and getattr(lan, "enabled", False):
                 msg = "Host 不被允许（--lan 只接受本机回环 / 局域网 IP / .local 主机名）：%s" \
@@ -3008,26 +4870,18 @@ class Handler(BaseHTTPRequestHandler):
             req_path = urllib.parse.urlsplit(self.path).path
             origin = str(self.headers.get("Origin") or "").strip()
             method = (self.command or "GET").upper()
-            # /bridge/* 已纳入鉴权：非回环 LAN 未鉴权请求一律先回 401（即使带了 Origin），
-            # 避免未认证的局域网/跨站页面把 /bridge/* 当成匿名写接口。
-            if req_path == "/bridge" or req_path.startswith("/bridge/"):
-                if (lan_access.api_requires_auth(req_path)
-                        and not lan.is_authorized(self.client_address[0], self.headers)):
-                    self.close_connection = True  # 没读 body，不能复用连接
-                    return self._json({"ok": False, "error": "需要输入连接密码解锁",
-                                       "auth_required": True}, 401)
             if (origin and not self._is_same_origin(origin)
                     and method in ("POST", "PUT", "DELETE", "PATCH")
                     and req_path != "/api/lan/auth"
                     and not self._apk_bearer_write_allowed()):
-                self.close_connection = True  # 没读 body，不能复用连接
-                self._drain_request_body()
+                self._drain_rejected_body()   # 排空小 body 再关，防 Windows RST 吞 403 JSON
+                self.close_connection = True  # 已排空也不能复用连接
                 return self._err("跨站请求被拒绝（Origin=%s）" % origin, 403)
             if (lan_access.api_requires_auth(req_path)
                     and not lan.is_authorized(self.client_address[0], self.headers)):
-                self.close_connection = True  # 没读 body，不能复用连接
-                self._drain_request_body()
-                return self._json({"ok": False, "error": "需要输入连接密码解锁",
+                self._drain_rejected_body()   # 排空小 body 再关，防 Windows RST 吞 401 JSON
+                self.close_connection = True  # 已排空也不能复用连接
+                return self._json({"ok": False, "error": "需要输入 6 位 PIN 解锁",
                                    "auth_required": True}, 401)
         try:
             out = fn()
@@ -3084,52 +4938,16 @@ class Handler(BaseHTTPRequestHandler):
     do_PATCH = do_PUT
 
 
-def build_turn_ice_servers(cfg) -> list:
-    """把用户在配置向导第 4 步可选填的 TURN 转成 WebRTC iceServers 条目（默认留空 = 不启用）。"""
-    try:
-        urls = cfg.parse_turn_urls(cfg.mobile_turn_urls())
-    except Exception:                                           # noqa: BLE001
-        urls = []
-    if not urls:
-        return []
-    secret = str(cfg.mobile_turn_secret() or "").strip()
-    entry = {"urls": urls}
-    if secret:
-        if ":" in secret:
-            user, _, pwd = secret.partition(":")
-            if user:
-                entry["username"] = user
-                entry["credential"] = pwd
-        else:
-            expiry = int(time.time()) + 12 * 3600
-            username = "%d:photosorter" % expiry
-            digest = hmac.new(secret.encode("utf-8"), username.encode("utf-8"), hashlib.sha1).digest()
-            entry["username"] = username
-            entry["credential"] = base64.b64encode(digest).decode("ascii")
-    return [entry]
-
-
-def mobile_signal_config(state, explicit_bridge: str = ""):
-    """决定手机信标模式：显式 --bridge-url/env > 配置 > 默认公共免费信令。"""
-    explicit = str(explicit_bridge or "").strip().rstrip("/")
-    if explicit:
-        return "custom", explicit
-    try:
-        mode = state.config.mobile_signal_mode()
-        url = state.config.mobile_signal_custom_url()
-    except Exception:                                           # noqa: BLE001
-        mode, url = "public", ""
-    if mode == "custom" and url:
-        return "custom", str(url).strip().rstrip("/")
-    return "public", ""
-
-
 def make_server(state: AppState, port=0, host=HOST, lan=None) -> ThreadingHTTPServer:
     """建服务（不阻塞）；测试用 port=0 拿随机端口。
 
     默认只允许 127.0.0.1；显式传入启用的 LanAccess（--lan 模式）时交给
-    lan_access.make_lan_server 监听双栈 / 0.0.0.0，并挂上连接密码鉴权配置。
+    lan_access.make_lan_server 监听双栈 / 0.0.0.0，并挂上 PIN 鉴权配置。
     """
+    try:
+        cleanup_tmp_backup_dir(state.app_home)      # 启动清理上次异常残留的上传临时文件
+    except Exception:                                       # noqa: BLE001
+        pass
     if lan is not None and getattr(lan, "enabled", False):
         return lan_access.make_lan_server(Handler, state, int(port), lan=lan)
     if host != HOST:
@@ -3149,9 +4967,10 @@ def main(argv=None) -> int:
     ap.add_argument("--library", default="")
     ap.add_argument("--no-open", action="store_true", help="兼容参数：服务模式本来就不开浏览器")
     ap.add_argument("--lan", action="store_true",
-                    help="开启局域网访问（0.0.0.0/双栈 + 连接密码鉴权）；默认仍只监听 127.0.0.1")
+                    help="开启局域网访问（0.0.0.0/双栈 + 6 位 PIN 鉴权）；默认仍只监听 127.0.0.1")
     ap.add_argument("--bridge-url", default="",
-                    help="可选：启动 WebRTC P2P 只读宿主并登记到搭桥信令服务（如 http://203.0.113.10:8799）；默认关闭")
+                    help="桥接/信令服务器地址（默认内置免费公共信标 %s，无需自建服务器）"
+                         % public_beacon.DEFAULT_BEACON_URL)
     args = ap.parse_args(argv)
 
     home = Path(args.app_home).expanduser() if args.app_home else paths.app_home()
@@ -3172,7 +4991,7 @@ def main(argv=None) -> int:
         except library.PhotoSorterError as e:
             log("打开图库失败：%s" % e)
 
-    # 手机连接的持久身份（配对码 / host_secret / 连接密码）：放用户数据目录，重启后保持不变
+    # 手机连接的持久身份（配对码 / host_secret / PIN）：放用户数据目录，重启后保持不变
     identity = lan_access.MobileIdentity(home)
     try:
         identity.load_or_create()
@@ -3196,57 +5015,32 @@ def main(argv=None) -> int:
            "Windows Shell" if (PIL_AVAILABLE and os.name == "nt") else "SVG 占位图"))
     if lan is not None and lan.enabled:
         urls = [item["url"] for item in lan.addresses]
-        log("局域网模式已开启：连接密码=%s（本机 127.0.0.1 免登；手机访问请用 /connect 或直连地址，"
-            "首次需输入连接密码）" % lan.pin)
+        log("局域网模式已开启：PIN=%s（本机 127.0.0.1 免登；手机访问请用 /connect 或直连地址，"
+            "首次需输入 PIN）" % lan.pin)
         log("候选直连地址：%s" % ("、".join(urls) if urls else "未探测到可用局域网 IPv4/全局 IPv6"))
-    explicit_bridge = str(args.bridge_url or os.environ.get(lan_access.BRIDGE_ENV, "") or "").strip()
-    mobile_enabled = (bool(lan is not None and getattr(lan, "enabled", False))
-                      or bool(explicit_bridge)
-                      or str(os.environ.get("PHOTO_SORTER_MOBILE") or "").strip().lower()
-                      in ("1", "true", "yes"))
-    signal_mode, signal_custom_url = mobile_signal_config(state, explicit_bridge)
-    httpd.signal_mode = signal_mode if mobile_enabled else "off"   # type: ignore[attr-defined]
-    httpd.signal_custom_url = signal_custom_url                     # type: ignore[attr-defined]
-    httpd.public_bridge = None                                      # type: ignore[attr-defined]
-    serve_thread = threading.Thread(target=httpd.serve_forever,
-                                    kwargs={"poll_interval": 0.4},
-                                    name="photo-sorter-http", daemon=True)
-    serve_thread.start()
+    bridge_url = str(args.bridge_url or os.environ.get(lan_access.BRIDGE_ENV, "")
+                     or public_beacon.DEFAULT_BEACON_URL).strip()
     p2p = None
-    if mobile_enabled:
-        if signal_mode == "public":
-            try:
-                httpd.public_bridge = public_signal.PublicBridge(log=log).start()
-                log("手机信标：公共免费信令（MQTT 多节点自动切换 + 配对码派生密钥端到端加密）")
-            except Exception as e:                              # noqa: BLE001
-                log("公共免费信令启动失败（可改用自定义信标服务器）：%s" % e)
-            bridge_url = "http://127.0.0.1:%d" % int(httpd.server_address[1])
-        else:
-            bridge_url = signal_custom_url
-            log("手机信标：自定义信标服务器 %s" % bridge_url)
-        if bridge_url:
-            try:
-                p2p = p2p_host.P2PHost(
-                    int(httpd.server_address[1]), bridge_url,
-                    lan=lan if (lan is not None and lan.enabled) else None,
-                    pin=identity.pin or None,
-                    identity=identity,
-                    app_home=home, edge_path=os.environ.get("P2P_EDGE_PATH", ""), log=log)
-                p2p.signal_mode = signal_mode
-                p2p.custom_bridge_url = signal_custom_url if signal_mode == "custom" else ""
-                p2p.extra_ice_servers = build_turn_ice_servers(state.config)
-                httpd.p2p_host = p2p                     # type: ignore[attr-defined]
-                status = p2p.start()
-                log("手机 P2P 宿主已开启：配对码=%s（持久化）信标模式=%s 宿主页=%s"
-                    % (status.get("code") or "-", signal_mode,
-                       "已启动" if status.get("host_page_alive") else "未启动"))
-                udp_status = status.get("udp_tunnel") or {}
-                if udp_status.get("enabled"):
-                    log("原生 UDP 穿透通道已开启：端口 %s 公钥指纹 %s"
-                        % (udp_status.get("port") or "-",
-                           udp_status.get("pubkey_fingerprint") or "-"))
-            except Exception as e:                              # noqa: BLE001
-                log("手机 P2P 宿主启动失败：%s" % e)
+    if bridge_url:
+        try:
+            p2p = p2p_host.P2PHost(
+                int(httpd.server_address[1]), bridge_url,
+                lan=lan if (lan is not None and lan.enabled) else None,
+                pin=identity.pin or None,
+                identity=identity,
+                app_home=home, edge_path=os.environ.get("P2P_EDGE_PATH", ""), log=log)
+            httpd.p2p_host = p2p                     # type: ignore[attr-defined]
+            status = p2p.start()
+            log("WebRTC P2P 只读宿主已开启：桥接=%s 配对码=%s（持久化） PIN=%s 宿主页=%s"
+                % (bridge_url, status.get("code") or "-", p2p.sessions.pin,
+                   "已启动" if status.get("host_page_alive") else "未启动"))
+            udp_status = status.get("udp_tunnel") or {}
+            if udp_status.get("enabled"):
+                log("原生 UDP 穿透通道已开启：端口 %s 公钥指纹 %s"
+                    % (udp_status.get("port") or "-",
+                       udp_status.get("pubkey_fingerprint") or "-"))
+        except Exception as e:                                  # noqa: BLE001
+            log("WebRTC P2P 只读宿主启动失败：%s" % e)
     warmer = None
     if thumb_warmer.env_enabled() and PIL_AVAILABLE:
         try:
@@ -3263,8 +5057,7 @@ def main(argv=None) -> int:
             warmer = None
             log("WebP 缩略图后台预热启动失败（不影响主服务）：%s" % e)
     try:
-        while serve_thread.is_alive():
-            serve_thread.join(timeout=0.5)
+        httpd.serve_forever(poll_interval=0.4)
     except KeyboardInterrupt:
         pass
     finally:
@@ -3282,16 +5075,6 @@ def main(argv=None) -> int:
                 p2p.stop()
             except Exception:                                   # noqa: BLE001
                 pass
-        public_bridge = getattr(httpd, "public_bridge", None)
-        if public_bridge is not None:
-            try:
-                public_bridge.stop()
-            except Exception:                                   # noqa: BLE001
-                pass
-        try:
-            httpd.shutdown()
-        except Exception:                                       # noqa: BLE001
-            pass
         httpd.server_close()
         log("服务已退出")
     return 0

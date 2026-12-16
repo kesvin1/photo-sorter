@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 r"""桌面入口 / 运行期托管测试：退出判定、互斥体、作业对象、服务托管、
-`--serve` 模式、冻结包命令构造，以及 `client_app.py --no-window` 的端到端启停
-（验证不强杀也不留孤儿）。
+以及 `client_app.py --no-window` 的端到端启停（验证不强杀也不留孤儿）。
+
 """
 from __future__ import annotations
 
@@ -26,6 +26,7 @@ import client_app  # noqa: E402
 import paths       # noqa: E402
 import runtime as rt  # noqa: E402
 import server      # noqa: E402
+import tray        # noqa: E402
 
 PY = sys.executable
 
@@ -142,6 +143,119 @@ class DecideExitTests(unittest.TestCase):
         self.assertEqual(client_app.exit_code_for(
             "页面心跳断了 100s（窗口已关闭）", True, window), 0)
         self.assertEqual(client_app.exit_code_for(None, False, None), 0)
+
+    def test_tray_mode_keeps_alive_when_window_closed(self):
+        # 托盘模式：Edge 进程退出且心跳断超过 8 秒 → 不再退出（主循环转入托盘保活）
+        self.assertIsNone(client_app.decide_exit(
+            1000, 0, 990, True, False, idle_limit=90,
+            never_connected_limit=75, window_visible=False, tray_mode=True))
+        # 托盘模式：即使心跳超 90s 也不退出
+        self.assertIsNone(client_app.decide_exit(
+            2000, 0, 1800, True, True, idle_limit=90,
+            never_connected_limit=75, window_visible=True, tray_mode=True))
+        # 但 window_closed_reason 仍能识别窗口已关闭，供主循环记录并转托盘
+        reason = client_app.window_closed_reason(
+            1000, 0, 990, True, False, window_visible=False)
+        self.assertIsNotNone(reason)
+        self.assertIn("窗口已关闭", reason)
+        self.assertIn("心跳", reason)
+
+    def test_tray_mode_service_death_still_exits(self):
+        reason = client_app.decide_exit(
+            1000, 0, 999, True, False, idle_limit=90, window_visible=False,
+            service_alive=False, service_exit=1, tray_mode=True)
+        self.assertIsNotNone(reason)
+        self.assertIn("本地服务已退出", reason)
+
+
+class TrayTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="photo-sorter-tray-"))
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_menu_action_mapping(self):
+        self.assertEqual(tray.menu_action(tray.IDM_OPEN), "open")
+        self.assertEqual(tray.menu_action(tray.IDM_COPY_PAIRING), "copy")
+        self.assertEqual(tray.menu_action(tray.IDM_EXIT), "exit")
+        self.assertIsNone(tray.menu_action(0))
+        self.assertIsNone(tray.menu_action(999))
+        self.assertIn("退出程序", tray.MENU_LABELS[tray.IDM_EXIT])
+        self.assertIn("停止后台服务", tray.MENU_LABELS[tray.IDM_EXIT])
+
+    def test_tray_window_class_scoped_by_app_home(self):
+        a = tray.tray_window_class(self.tmp / "a")
+        b = tray.tray_window_class(self.tmp / "b")
+        self.assertTrue(a.startswith("PhotoSorterTrayHost_"))
+        self.assertNotEqual(a, b)
+
+    def test_second_instance_notifies_tray_to_reopen_without_window(self):
+        """无 Edge 窗口的托盘后台实例：单实例第二次启动必须通知它重新打开主窗口。"""
+        home = self.tmp / "home-no-window"
+        tray_icon = tray.TrayIcon(home, enable_icon=False)
+        try:
+            self.assertTrue(tray_icon.start(5.0), tray_icon.error)
+            self.assertGreater(tray_icon.hwnd, 0)
+            self.assertEqual(tray.find_tray_window(home), tray_icon.hwnd)
+            how = client_app.activate_existing_instance(home)
+            self.assertEqual(how, "notified_tray")
+            acts = []
+            deadline = time.time() + 2.0
+            while time.time() < deadline and "open" not in acts:
+                acts.extend(tray_icon.drain_actions())
+                time.sleep(0.05)
+            self.assertIn("open", acts)
+        finally:
+            tray_icon.stop(3.0)
+        # 托盘实例停止后隐藏窗口销毁，不会误报已通知
+        self.assertEqual(tray.find_tray_window(home), 0)
+        self.assertFalse(tray.notify_tray_activate(home))
+        self.assertEqual(client_app.activate_existing_instance(home, focus_fn=lambda: False),
+                         "none")
+
+    def test_tray_menu_exit_dispatches_exit_action(self):
+        """右键菜单「退出程序（停止后台服务）」→ 主循环收到 exit 动作并映射为退出原因。"""
+        home = self.tmp / "home-exit"
+        tray_icon = tray.TrayIcon(home, enable_icon=False)
+        try:
+            self.assertTrue(tray_icon.start(5.0), tray_icon.error)
+            self.assertEqual(tray_icon.dispatch_menu_command(tray.IDM_EXIT), "exit")
+            acts = tray_icon.drain_actions()
+            self.assertEqual(acts, ["exit"])
+            reason = client_app.tray_exit_reason(acts[0])
+            self.assertIn("托盘菜单", reason)
+            self.assertIn("退出程序", reason)
+            self.assertEqual(client_app.exit_code_for(reason, True, object()), 0)
+            self.assertEqual(client_app.tray_exit_reason("open"), "")
+            self.assertEqual(client_app.tray_exit_reason("copy"), "")
+        finally:
+            tray_icon.stop(3.0)
+
+    def test_format_pairing_info(self):
+        status = {
+            "enabled": True, "registered": True,
+            "code": "ABC123", "pin": "246810",
+            "bridge_url": "https://your-bridge.example.com:8799",
+            "sessions": 2, "authed_sessions": 1,
+            "udp_tunnel": {"enabled": True, "port": 57400},
+        }
+        text = client_app.format_pairing_info(status)
+        for token in ("ABC123", "246810", "已连上搭桥服务",
+                      "https://your-bridge.example.com:8799", "手机会话：2（已认证 1）",
+                      "UDP 隧道端口：57400"):
+            self.assertIn(token, text)
+        off = client_app.format_pairing_info({"enabled": False})
+        self.assertIn("未启用", off)
+        self.assertNotIn("UDP 隧道端口", off)
+        self.assertEqual(client_app.format_pairing_info(None), "")
+
+    def test_no_tray_cli_flag(self):
+        r = subprocess.run([PY, str(ROOT / "client_app.py"), "--help"],
+                           cwd=str(ROOT), capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=20)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("--no-tray", r.stdout)
 
 
 class ServeModeTests(unittest.TestCase):
@@ -427,43 +541,6 @@ class ClientEndToEndTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         server_log = (self.home / "logs" / "server.log").read_text(encoding="utf-8", errors="replace")
         self.assertIn("打开图库失败", server_log)
-
-    def test_serve_subcommand_starts_real_http_service(self):
-        port = paths.free_port(0)
-        env = dict(os.environ)
-        env["PYTHONIOENCODING"] = "utf-8"
-        proc = subprocess.Popen(
-            [PY, str(ROOT / "client_app.py"), "--serve", "--port", str(port),
-             "--app-home", str(self.home), "--library", str(self.lib), "--no-open"],
-            cwd=str(ROOT), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, encoding="utf-8", errors="replace")
-        try:
-            deadline = time.time() + 20
-            health = None
-            while time.time() < deadline and proc.poll() is None:
-                try:
-                    data = rt.http_json("http://127.0.0.1:%d/api/health" % port, timeout=1.0)
-                    if data.get("ok"):
-                        health = data
-                        break
-                except Exception:                                   # noqa: BLE001
-                    time.sleep(0.2)
-            self.assertIsNotNone(health, "client_app --serve 未能在限时内提供 /api/health")
-            st = rt.http_json("http://127.0.0.1:%d/api/state" % port)
-            self.assertEqual(st["counts"]["total"], 1)
-            self.assertEqual(st["root"], str(self.lib.resolve()))
-        finally:
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
-            else:
-                proc.communicate()
-        time.sleep(0.5)
-        self.assertTrue(port_closed(port), "--serve 退出后端口仍在监听")
 
 
 if __name__ == "__main__":

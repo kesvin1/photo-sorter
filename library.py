@@ -1,9 +1,8 @@
 # -*- coding: utf-8 -*-
 """照片筛选器 · 业务核心（扫描 / 时间线 / 未分类 / 类目 / 移动防覆盖 / 回收站 / 撤回）。
 
-server.py 只做 HTTP 外壳，tests 直接测这里。
 
-三条硬规则：
+三条硬规则（用户逻辑图）：
   1. **时间相册只读**：按文件最后修改时间 mtime 倒序、按「年-月-日」分组，
      全库预览，绝不移动/改名/改内容。
   2. **分拣只移动、永不覆盖**：1~9、0 归到 10 个类目子目录，同名自动 `xxx (2).jpg`。
@@ -20,11 +19,15 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import json
+import math
 import os
 import secrets
 import shutil
+import sqlite3
 import stat as stat_mod
+import struct
 import threading
 import time
 from collections import Counter, OrderedDict
@@ -40,9 +43,9 @@ except Exception:                               # noqa: BLE001
     _PILImage = None
     PIL_AVAILABLE = False
 
-# 常用图片格式（其余格式不列也不动）
+# 用户要求的常用图片格式（其余格式不列也不动）
 IMAGE_EXTS = frozenset({".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"})
-# 常见视频格式与图片一视同仁（大小写不敏感）
+# 2026-12-14 Item 68：常见视频格式与图片一视同仁（大小写不敏感）
 VIDEO_EXTS = frozenset({".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"})
 MEDIA_EXTS = IMAGE_EXTS | VIDEO_EXTS
 DEFAULT_TRASH_DIR = ".photo-sorter-trash"
@@ -295,7 +298,7 @@ def is_top_folder(rel: str) -> bool:
     return "/" not in str(rel or "").replace("\\", "/").strip("/")
 
 # --------------------------------------------------------------------------- 类目
-# **不预置任何分类**，由用户自己添加。
+# 用户 2026-12-13 二次试用后拍板：**不再预置任何分类**，由用户自己添加。
 # 下面这 9 个旧版预设名只用于识别「从没改过分类」的老配置并一次性清空。
 LEGACY_DEFAULT_CATEGORY_NAMES = ("人物", "风景", "美食", "截图", "文档", "宠物", "旅行", "收藏", "其他")
 # 旧版 10 槽位顺序（1~9、0）只用于老配置迁移；新版槽位数量不限。
@@ -780,7 +783,7 @@ def category_dir(root, category, trash_dir_name: str = DEFAULT_TRASH_DIR) -> Pat
 def category_usage(root, category, trash_dir_name: str = DEFAULT_TRASH_DIR) -> dict:
     """统计分类目录里到底有什么（只读，不跟随符号链接/junction）。
 
-    删除分类前必须先看清楚：目录为空才直接移除，非空必须让用户选
+    用户要求删除分类前必须先看清楚：目录为空才直接移除，非空必须让他选
     「移回未分类」或「移入回收站」，绝不允许静默连目录带照片一起删。
     """
     target = category_dir(root, category, trash_dir_name)
@@ -940,7 +943,7 @@ def move_category_files_to_root(root, category, trash_dir_name: str = DEFAULT_TR
     """把分类目录里的普通文件平铺移出，同名自动加序号。
 
     `dest_rel=None` 时移回图库根目录；传 `未分类` 时移进保留的 `未分类/` 文件夹
-    （新版删除分类/子图库都走这里，保持图库目录整洁）。平铺是为了：
+    （新版删除分类/子图库都走这里，配合图库同步更整洁）。平铺是为了：
     ① 绝不覆盖任何同名文件；② 不会把子目录名撞成另一个分类目录。
     """
     root_p = Path(root).resolve()
@@ -1206,6 +1209,72 @@ def _skip_dir(name: str, full: Path, trash_dir_name: str) -> bool:
     return False
 
 
+def discover_top_categories(root, trash_dir_name: str = DEFAULT_TRASH_DIR) -> list[str]:
+    """扫描图库根目录下一级的真实子文件夹，返回可自动登记为一级分类的目录名。
+
+    - 只认真实目录（不跟随符号链接/junction，跳过隐藏/系统属性目录与回收站）；
+    - 跳过 `未分类` / `收藏夹` / 当前 `trash_dir_name` 等保留目录，以及
+      `validate_folder_name` 不接受的目录名（含首尾空格等会被改写的名字）；
+    - 只扫描第一级：更深层的子文件夹由 `targets_tree` / `browse_dir` 递归展示为子图库；
+    - 按名称稳定排序（不区分大小写，同名大小写再按原名），只读不写盘。
+    """
+    root_p = Path(root)
+    trash_dir_name = trash_dir_name or DEFAULT_TRASH_DIR
+    try:
+        entries = list(os.scandir(root_p))
+    except OSError as e:
+        raise PhotoSorterError("图库目录读不到：%s（%s）" % (root_p, e)) from e
+    names: list[str] = []
+    for entry in entries:
+        try:
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+        except OSError:
+            continue
+        name = entry.name
+        if _skip_dir(name, Path(entry.path), trash_dir_name):
+            continue
+        try:
+            clean = validate_folder_name(name, trash_dir_name)
+        except (InvalidNameError, InvalidPathError):
+            continue
+        if clean != name:
+            # 例如首尾带空格：登记成 clean 会和磁盘上的真实目录名对不上，直接跳过。
+            continue
+        names.append(name)
+    names.sort(key=lambda n: (n.casefold(), n))
+    return names
+
+
+def ensure_system_dirs(root, trash_dir_name: str = DEFAULT_TRASH_DIR) -> list[str]:
+    """确保图库根下「未分类 / 收藏夹 / 当前回收站」三大实体文件夹存在（打开/重扫图库即调用）。
+
+    - 只创建普通实体目录（exist_ok），返回本次新建的名称列表；
+    - 已存在的文件/目录/符号链接/junction 一律不覆盖、不跟随；
+    - 不可写或被占用时跳过（不阻断打开图库，后续真正用到时仍会按原路径报错）。
+    - 这些保留目录继续被 discover_top_categories 排除，不会重复登记成自建分类。
+    """
+    root_p = Path(root).resolve()
+    if not root_p.is_dir():
+        raise PhotoSorterError("图库目录不存在或不是文件夹：%s" % root_p)
+    trash_name = validate_trash_dir_name(trash_dir_name or DEFAULT_TRASH_DIR)
+    created: list[str] = []
+    for name in (UNCLASSIFIED_DIR, FAVORITES_DIR, trash_name):
+        target = root_p / name
+        try:
+            if target.exists() or target.is_symlink():
+                continue
+            if hasattr(os.path, "isjunction") and os.path.isjunction(target):
+                continue
+            target.mkdir(exist_ok=False)
+            created.append(name)
+        except FileExistsError:
+            continue
+        except OSError:
+            continue
+    return created
+
+
 def scan(root, trash_dir_name: str = DEFAULT_TRASH_DIR) -> list[Photo]:
     """递归扫描图库，跳过回收站 / 系统目录 / 符号链接与 junction；按 mtime 倒序。"""
     root_p = Path(root).resolve()
@@ -1378,9 +1447,22 @@ def library_counts(photos, categories, trash_count: int = 0) -> dict:
 
 
 # --------------------------------------------------------------------------- 移动
-def _checked_dest(root: Path, folder: str) -> Path:
+def is_system_folder_name(rel) -> bool:
+    """是否是三大系统实体库的目录名（未分类 / 收藏夹）。"""
+    text = str(rel or "").strip().strip("/")
+    return text.casefold() in (FAVORITES_DIR.casefold(), UNCLASSIFIED_DIR.casefold())
+
+
+def _checked_dest(root: Path, folder: str, allow_reserved: bool = False) -> Path:
     """校验并确保分类/子图库目标目录存在（逐段防链接、隐藏、越界）。"""
-    return ensure_target_dir(root, folder)
+    return ensure_target_dir(root, folder, allow_reserved=allow_reserved)
+
+
+def _category_allows_reserved(category: dict) -> bool:
+    if not isinstance(category, dict):
+        return False
+    folder = str(category.get("folder") or "").strip().strip("/")
+    return bool(category.get("system")) or is_system_folder_name(folder)
 
 
 def move_file(src: Path, dest: Path) -> Path:
@@ -1477,12 +1559,14 @@ def rename_photo(root, rel: str, new_name, trash_dir_name: str = DEFAULT_TRASH_D
 
 
 def move_to_category(root, rel: str, category: dict, trash_dir_name: str = DEFAULT_TRASH_DIR) -> dict:
-    """把图库里的一张照片归到分类/子图库目录（多级目标同样安全）。"""
+    """把图库里的一张照片归到分类/子图库目录（多级目标同样安全；支持系统实体库 未分类/收藏夹）。"""
     root_p = Path(root).resolve()
     src = resolve_rel(root_p, rel)
     rel = rel_posix(src, root_p)
-    folder = validate_target_path(category["folder"], trash_dir_name)
-    dest_dir = _checked_dest(root_p, folder)
+    allow_reserved = _category_allows_reserved(category)
+    folder = validate_target_path(category["folder"], trash_dir_name,
+                                  allow_reserved=allow_reserved)
+    dest_dir = _checked_dest(root_p, folder, allow_reserved=allow_reserved)
     if src.parent.resolve() == dest_dir.resolve():
         raise PhotoSorterError("这张照片已经在「%s」里了" % category["name"])
     final = move_file(src, dest_dir / src.name)
@@ -1614,14 +1698,16 @@ def undo_rel_path(root, rel: str) -> Path:
 
 def copy_to_category(root, rel: str, category: dict,
                      trash_dir_name: str = DEFAULT_TRASH_DIR) -> dict:
-    """把图库里的一张照片复制到类目子目录（原照片保留在原地）。"""
+    """把图库里的一张照片复制到类目子目录（原照片保留在原地；支持系统实体库 未分类/收藏夹）。"""
     root_p = Path(root).resolve()
     src = resolve_rel(root_p, rel)
     rel = rel_posix(src, root_p)
-    folder = validate_target_path(category["folder"], trash_dir_name)
+    allow_reserved = _category_allows_reserved(category)
+    folder = validate_target_path(category["folder"], trash_dir_name,
+                                  allow_reserved=allow_reserved)
     if photo_in_folder(rel, folder):
         raise PhotoSorterError("这张照片已经在「%s」里了，不能复制到同一分类" % category["name"])
-    dest_dir = _checked_dest(root_p, folder)
+    dest_dir = _checked_dest(root_p, folder, allow_reserved=allow_reserved)
     final = copy_file(src, dest_dir / src.name)
     fp = file_fingerprint(final)
     return {
@@ -1640,8 +1726,64 @@ def copy_to_category(root, rel: str, category: dict,
     }
 
 
+def _same_file_bytes(a: Path, b: Path) -> bool:
+    """流式逐块比较两个已校验的普通文件内容是否完全一致（只读，不跟随链接）。"""
+    try:
+        with open(a, "rb") as fa, open(b, "rb") as fb:
+            while True:
+                ca = fa.read(1024 * 1024)
+                cb = fb.read(1024 * 1024)
+                if ca != cb:
+                    return False
+                if not ca:
+                    return True
+    except OSError:
+        return False
+
+
+def find_existing_favorite_copy(dest_dir: Path, src: Path):
+    """在收藏夹根目录找源文件的同一份收藏副本（扩展名 + 大小 + 内容逐字节一致）。
+
+    Item 113：手机端重复上滑收藏（或 App 重启后再次上滑）不应反复生成 `xxx (2).jpg` 副本；
+    同名但内容不同/被外部改过的旧副本不算命中，仍由 copy_file 自动改名、绝不覆盖。
+    只读 lstat + 流式比较，绝不跟随符号链接/junction。
+    """
+    dest_dir = Path(dest_dir)
+    src = Path(src)
+    try:
+        st = os.lstat(src)
+    except OSError:
+        return None
+    if not stat_mod.S_ISREG(st.st_mode):
+        return None
+    if not dest_dir.is_dir():
+        return None
+    try:
+        entries = sorted(dest_dir.iterdir(), key=lambda p: (p.name != src.name, p.name.casefold()))
+    except OSError:
+        return None
+    for cand in entries:
+        try:
+            cst = os.lstat(cand)
+        except OSError:
+            continue
+        if not stat_mod.S_ISREG(cst.st_mode):
+            continue
+        if int(cst.st_size) != int(st.st_size):
+            continue
+        if cand.suffix.lower() != src.suffix.lower():
+            continue
+        if _same_file_bytes(cand, src):
+            return cand
+    return None
+
+
 def copy_to_favorites(root, rel: str) -> dict:
-    """收藏 = 复制到固定保留目录 `收藏夹`，原照片永远保留在原处。"""
+    """收藏 = 复制到固定保留目录 `收藏夹`，原照片永远保留在原处。
+
+    若收藏夹里已有与源文件逐字节一致的副本（例如同一张照片被重复收藏），
+    直接返回已有副本并标记 `already: True`，不再生成 `xxx (2).jpg`。
+    """
     root_p = Path(root).resolve()
     src = resolve_rel(root_p, rel)
     rel = rel_posix(src, root_p)
@@ -1658,6 +1800,23 @@ def copy_to_favorites(root, rel: str) -> dict:
         raise PhotoSorterError("图库下的「%s」不是文件夹，不能当收藏夹" % FAVORITES_DIR)
     if dest_dir.exists() and has_hidden_or_system_attr(dest_dir):
         raise PhotoSorterError("「%s」带隐藏/系统属性，程序不往里复制" % FAVORITES_DIR)
+    existing = find_existing_favorite_copy(dest_dir, src)
+    if existing is not None:
+        fp = file_fingerprint(existing)
+        return {
+            "category": FAVORITES_DIR,
+            "hotkey": "",
+            "mode": "copy",
+            "src_rel": rel,
+            "dest_rel": rel_posix(existing, root_p),
+            "renamed": existing.name != src.name,
+            "name": src.name,
+            "dest_name": existing.name,
+            "media_type": media_type_for(existing.name),
+            "size": fp["size"],
+            "mtime_ns": fp["mtime_ns"],
+            "already": True,
+        }
     final = copy_file(src, dest_dir / src.name)
     fp = file_fingerprint(final)
     return {
@@ -1672,6 +1831,7 @@ def copy_to_favorites(root, rel: str) -> dict:
         "media_type": media_type_for(final.name),
         "size": fp["size"],
         "mtime_ns": fp["mtime_ns"],
+        "already": False,
     }
 
 
@@ -2421,13 +2581,15 @@ def ingest_file(root, src, dest_rel: str = UNCLASSIFIED_DIR, rel_dirs=(),
 
 def feed_paths(root, sources, keep_structure: bool = False,
                trash_dir_name: str = DEFAULT_TRASH_DIR, verify: bool = True,
-               max_files: int = 5000, max_depth: int = 8) -> dict:
-    """「投喂图库」：把一批外部文件/文件夹按原格式复制进 `<图库>/未分类`。
+               max_files: int = 5000, max_depth: int = 8,
+               dedupe: bool = False, existing_hashes=None) -> dict:
+    """「📥 投喂进未分类」：把一批外部文件/文件夹按原格式复制进 `<图库>/未分类`。
 
     - 支持图片与常见视频；文件夹默认平铺，`keep_structure=True` 时保留相对子目录结构；
     - 不跟随符号链接/junction，跳过隐藏/系统目录与回收站；
     - 非图片/视频、损坏图片、图库内文件都进 `skipped`，绝不冒充成功；
-    - 同名自动 `(2)`，原 mtime 保持（时间线顺序不乱）。
+    - 同名自动 `(2)`，原 mtime 保持（时间线顺序不乱）；
+    - `dedupe=True` 时按 SHA-256 对 `existing_hashes` 与本批内容去重（同内容跳过不复制）。
     """
     if not isinstance(sources, (list, tuple)):
         raise InvalidPathError("投喂源必须是路径列表")
@@ -2437,19 +2599,40 @@ def feed_paths(root, sources, keep_structure: bool = False,
     archived: list[dict] = []
     skipped: list[dict] = []
     truncated = False
+    deduped_count = 0
+    seen_hashes = set()
+    for raw_hash in (existing_hashes or ()):
+        h = str(raw_hash or "").strip().lower()
+        if len(h) == 64:
+            seen_hashes.add(h)
 
     def note(path, reason):
         skipped.append({"path": str(path), "reason": str(reason)})
 
     def ingest_one(path: Path, rel_dirs=()):
-        nonlocal truncated
+        nonlocal truncated, deduped_count
         if len(archived) >= max_files:
             truncated = True
             note(path, "超过单批 %d 个文件上限，未处理" % max_files)
             return
+        sha = ""
+        if dedupe:
+            try:
+                sha = compute_file_sha256(path)
+            except Exception as e:                              # noqa: BLE001
+                note(path, "计算 SHA-256 失败：%s" % e)
+                return
+            if sha and sha in seen_hashes:
+                deduped_count += 1
+                note(path, "内容重复（SHA-256），已跳过")
+                return
         try:
-            archived.append(ingest_file(root_p, path, UNCLASSIFIED_DIR, rel_dirs,
-                                        trash_dir_name, verify=verify))
+            entry = ingest_file(root_p, path, UNCLASSIFIED_DIR, rel_dirs,
+                                trash_dir_name, verify=verify)
+            if dedupe and sha:
+                entry["sha256"] = sha
+                seen_hashes.add(sha)
+            archived.append(entry)
         except Exception as e:                                  # noqa: BLE001
             note(path, str(e))
 
@@ -2510,7 +2693,152 @@ def feed_paths(root, sources, keep_structure: bool = False,
         "archived_count": len(archived),
         "skipped_count": len(skipped),
         "truncated": truncated,
+        "deduped_count": deduped_count,
         "dest": UNCLASSIFIED_DIR,
+        "mode": "unclassified",
+        "verified": bool(PIL_AVAILABLE) and bool(verify),
+    }
+
+
+def import_folders_as_gallery(root, sources, trash_dir_name: str = DEFAULT_TRASH_DIR,
+                              verify: bool = True, existing_hashes=None,
+                              max_files: int = 5000, max_depth: int = 8) -> dict:
+    """「🗂️ 导入文件夹成图库」：把选中的文件夹直接复制到图库根目录并保留原有子目录层级。
+
+    - 选中文件夹 `旅行` 会落到 `<图库>/旅行/...`（含 `京都` 等子目录自动成为多级子图库）；
+    - 绝不打散进 `未分类`；文件夹名/子目录名按图库规则校验（保留名/隐藏/链接一律跳过）；
+    - SHA-256 对 `existing_hashes` 与本批去重，重复内容跳过不生成副本；
+    - 媒体校验与非媒体跳过同 feed_paths；同名不同内容仍自动 `(2)` 防覆盖；保留原 mtime。
+    """
+    if not isinstance(sources, (list, tuple)):
+        raise InvalidPathError("导入源必须是路径列表")
+    if not sources:
+        raise InvalidPathError("没有选择要导入的文件夹")
+    root_p = Path(root).resolve()
+    archived: list[dict] = []
+    skipped: list[dict] = []
+    galleries: list[str] = []
+    truncated = False
+    deduped_count = 0
+    seen_hashes = set()
+    for raw_hash in (existing_hashes or ()):
+        h = str(raw_hash or "").strip().lower()
+        if len(h) == 64:
+            seen_hashes.add(h)
+
+    def note(path, reason):
+        skipped.append({"path": str(path), "reason": str(reason)})
+
+    def ingest_one(path: Path, top_name: str, rel_dirs=()):
+        nonlocal truncated, deduped_count
+        if len(archived) >= max_files:
+            truncated = True
+            note(path, "超过单批 %d 个文件上限，未处理" % max_files)
+            return
+        try:
+            sha = compute_file_sha256(path)
+        except Exception as e:                                  # noqa: BLE001
+            note(path, "计算 SHA-256 失败：%s" % e)
+            return
+        if sha and sha in seen_hashes:
+            deduped_count += 1
+            note(path, "内容重复（SHA-256），已跳过")
+            return
+        try:
+            entry = ingest_file(root_p, path, top_name, rel_dirs,
+                                trash_dir_name, verify=verify)
+            entry["sha256"] = sha
+            entry["top"] = top_name
+            if sha:
+                seen_hashes.add(sha)
+            archived.append(entry)
+        except Exception as e:                                  # noqa: BLE001
+            note(path, str(e))
+
+    for raw in sources:
+        try:
+            src = _validate_feed_source(raw)
+        except Exception as e:                                  # noqa: BLE001
+            note(raw, e)
+            continue
+        if not src.exists():
+            note(src, "路径不存在")
+            continue
+        if src.is_symlink() or (hasattr(os.path, "isjunction") and os.path.isjunction(src)):
+            note(src, "符号链接/junction 不导入")
+            continue
+        if is_within(src, root_p):
+            note(src, "源路径在本次图库内，跳过（不重复复制）")
+            continue
+        if not src.is_dir():
+            note(src, "只支持导入文件夹（零散照片/视频请用「投喂进未分类」）")
+            continue
+        try:
+            top_name = validate_folder_name(src.name, trash_dir_name)
+        except Exception as e:                                  # noqa: BLE001
+            note(src, "文件夹不能作为图库导入：%s" % e)
+            continue
+        try:
+            ensure_target_dir(root_p, top_name, trash_dir_name)
+        except Exception as e:                                  # noqa: BLE001
+            note(src, "图库目录建不了：%s" % e)
+            continue
+        if top_name not in galleries:
+            galleries.append(top_name)
+        try:
+            for dirpath, dirnames, filenames in os.walk(str(src), followlinks=False):
+                cur = Path(dirpath)
+                kept = []
+                for name in dirnames:
+                    full = cur / name
+                    if _skip_dir(name, full, trash_dir_name):
+                        continue
+                    if hasattr(os.path, "isjunction") and os.path.isjunction(full):
+                        note(full, "junction 不导入")
+                        continue
+                    try:
+                        validate_folder_name(name, trash_dir_name)
+                    except Exception as e:                      # noqa: BLE001
+                        note(full, "子目录不能作为图库层级：%s" % e)
+                        continue
+                    kept.append(name)
+                dirnames[:] = kept
+                rel = cur.relative_to(src)
+                depth = len(rel.parts)
+                if depth > max_depth:
+                    dirnames[:] = []
+                    note(cur, "子目录超过 %d 层，跳过" % max_depth)
+                    continue
+                for fname in filenames:
+                    full = cur / fname
+                    if full.is_symlink() or (hasattr(os.path, "isjunction") and os.path.isjunction(full)):
+                        note(full, "符号链接/junction 不导入")
+                        continue
+                    if not is_media_name(fname):
+                        note(full, "不是受支持的图片或视频")
+                        continue
+                    try:
+                        st = full.stat()
+                        if not stat_mod.S_ISREG(st.st_mode):
+                            note(full, "不是普通文件")
+                            continue
+                    except OSError as e:
+                        note(full, "文件读不到：%s" % e)
+                        continue
+                    rel_dirs = tuple(rel.parts) if rel.parts else ()
+                    ingest_one(full, top_name, rel_dirs)
+        except OSError as e:
+            note(src, "文件夹读不到：%s" % e)
+    return {
+        "archived": archived,
+        "skipped": skipped,
+        "archived_count": len(archived),
+        "skipped_count": len(skipped),
+        "truncated": truncated,
+        "deduped_count": deduped_count,
+        "dest": "图库根目录",
+        "mode": "gallery",
+        "galleries": galleries,
         "verified": bool(PIL_AVAILABLE) and bool(verify),
     }
 
@@ -3231,3 +3559,816 @@ class UndoStack:
     def peek(self) -> dict | None:
         with self.lock:
             return dict(self._items[-1]) if self._items else None
+
+
+# --------------------------------------------------------------------------- 手机备份：账本 / 元数据 / 去重
+BACKUP_DIR = "手机备份"
+META_DEFAULT_LOCATION = "默认地点"
+META_DEFAULT_CAMERA = "未知设备"
+META_DEFAULT_SOURCE = "未知来源"
+BACKUP_LEDGER_FILENAME = "backup_ledger.db"
+
+# 常见手机相册/应用英文名统一成中文来源标签（大小写不敏感，仅做精确别名映射）
+_SOURCE_ALIASES = {
+    "camera": "相机", "dcim": "相机", "相机": "相机",
+    "wechat": "微信", "weixin": "微信", "微信": "微信",
+    "screenshots": "截图", "screenshot": "截图", "截屏": "截图", "截图": "截图",
+    "qq": "QQ", "腾讯qq": "QQ",
+    "download": "下载", "downloads": "下载", "下载": "下载",
+    "manual": "手动选择", "手动选择": "手动选择",
+}
+
+
+def clean_meta_text(raw, limit: int = 80) -> str:
+    """把 EXIF/请求头里的文本清理成单行可读标签（去 NUL/控制字符，压缩空白）。"""
+    if raw is None:
+        return ""
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            raw = bytes(raw).decode("utf-8", "ignore")
+        except Exception:                                       # noqa: BLE001
+            return ""
+    text = str(raw).replace("\x00", " ")
+    text = "".join(ch if (ord(ch) >= 32 and ch != "\x7f") else " " for ch in text)
+    text = " ".join(text.split()).strip()
+    if limit and len(text) > limit:
+        text = text[:limit].rstrip()
+    return text
+
+
+def normalize_source_label(raw, fallback: str = "") -> str:
+    """来源标签：客户端/相册上报值 → 友好中文别名；空值兜底来源文件夹名/未知来源。"""
+    text = clean_meta_text(raw, 64)
+    if text:
+        mapped = _SOURCE_ALIASES.get(text.casefold())
+        if mapped:
+            text = mapped
+        # 标签是展示用的单段文字，不允许路径分隔符混进 facet 值
+        text = text.replace("/", "_").replace("\\", "_").strip().strip(".").strip()
+    if not text:
+        text = clean_meta_text(fallback, 64)
+    if not text:
+        text = META_DEFAULT_SOURCE
+    if text in (".", ".."):
+        text = META_DEFAULT_SOURCE
+    return text[:64]
+
+
+def safe_folder_segment(label: str, trash_dir_name: str = DEFAULT_TRASH_DIR) -> str:
+    """把来源标签变成手机备份目录下的安全单段文件夹名（不越界、不撞保留目录）。"""
+    base = normalize_source_label(label)
+    chars = []
+    for ch in base:
+        if ch in '<>:"/\\|?*' or ord(ch) < 32:
+            chars.append("_")
+        else:
+            chars.append(ch)
+    text = "".join(chars).strip().strip(".").strip()
+    while ".." in text:
+        text = text.replace("..", "_")
+    if len(text) > 60:
+        text = text[:60].rstrip()
+    if not text or text in (".", ".."):
+        text = META_DEFAULT_SOURCE
+    reserved = {n.casefold() for n in RESERVED_TOP_DIRS}
+    if trash_dir_name:
+        reserved.add(str(trash_dir_name).casefold())
+    if text.casefold() in reserved or text.split(".")[0].upper() in RESERVED_NAMES:
+        text = text[:56] + "_"
+    try:
+        return validate_folder_name(text, trash_dir_name, allow_reserved=False)
+    except InvalidNameError:
+        return META_DEFAULT_SOURCE
+
+
+def safe_upload_filename(raw_name) -> str:
+    """校验上传文件名：拒绝路径分隔符/穿越/控制字符，不支持的格式一律拒绝。"""
+    if raw_name is None:
+        raise InvalidNameError("缺少文件名")
+    name = str(raw_name).strip()
+    if not name or name in (".", ".."):
+        raise InvalidNameError("文件名非法")
+    if "/" in name or "\\" in name or "\x00" in name:
+        raise InvalidNameError("文件名不能包含路径分隔符")
+    for ch in name:
+        if ord(ch) < 32 or ch == "\x7f":
+            raise InvalidNameError("文件名含控制字符")
+    name = "".join("_" if ch in '<>:"|?*' else ch for ch in name)
+    name = name.strip().rstrip(". ")
+    if not name or name in (".", ".."):
+        raise InvalidNameError("文件名非法")
+    if len(name) > 200:
+        stem = Path(name).stem
+        suffix = Path(name).suffix
+        keep = max(1, 200 - len(suffix))
+        name = stem[:keep].rstrip() + suffix
+    if not is_media_name(name):
+        raise InvalidNameError("不是受支持的图片或视频格式：%s" % name)
+    if name.split(".")[0].upper() in RESERVED_NAMES:
+        name = "_" + name
+    return name
+
+
+def source_fallback_from_rel(rel: str) -> str:
+    """已有图库照片的来源兜底：所在文件夹名（根目录散图兜底「根目录」）。"""
+    parent = PurePosixPath(str(rel or "")).parent
+    name = parent.name if str(parent) not in ("", ".") else ""
+    return clean_meta_text(name, 64) or "根目录"
+
+
+def clean_device_model(raw) -> str:
+    return clean_meta_text(raw, 80)
+
+
+def compute_file_sha256(path, chunk_size: int = 64 * 1024) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(chunk_size)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _parse_exif_datetime_ts(value):
+    """解析 EXIF 日期（YYYY:MM:DD HH:MM:SS 等）为本地时间戳；失败返回 None。"""
+    text = clean_meta_text(value, 40)
+    if not text:
+        return None
+    import re as _re
+    m = _re.match(r"^(\d{4})[:\-/](\d{1,2})[:\-/](\d{1,2})"
+                  r"(?:[ T](\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?", text)
+    if not m:
+        return None
+    try:
+        year, month, day = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        hour = int(m.group(4) or 0)
+        minute = int(m.group(5) or 0)
+        second = int(m.group(6) or 0)
+        if year < 1970 or year > 2100:
+            return None
+        dt = datetime(year, month, day, hour, minute, second)
+        ts = time.mktime(dt.timetuple())
+        if ts <= 0:
+            return None
+        return float(ts)
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def _format_taken_at(ts: float) -> str:
+    try:
+        return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(ts)))
+    except (ValueError, OverflowError, OSError):
+        return ""
+
+
+def _gps_coordinate(values, ref) -> float | None:
+    if values is None:
+        return None
+    try:
+        vals = list(values)
+    except TypeError:
+        return None
+    if len(vals) < 3:
+        return None
+    try:
+        deg = float(vals[0])
+        minutes = float(vals[1])
+        seconds = float(vals[2])
+    except (TypeError, ValueError):
+        return None
+    val = deg + minutes / 60.0 + seconds / 3600.0
+    if not math.isfinite(val):
+        return None
+    ref_text = clean_meta_text(ref, 4).upper()[:1]
+    if ref_text in ("S", "W"):
+        val = -val
+    return val
+
+
+def format_gps_location(lat, lon) -> str:
+    """可读坐标：31.230400°N, 121.473700°E；无效/全零坐标返回空串交兜底。"""
+    if lat is None or lon is None:
+        return ""
+    try:
+        lat_f = float(lat)
+        lon_f = float(lon)
+    except (TypeError, ValueError):
+        return ""
+    if not (math.isfinite(lat_f) and math.isfinite(lon_f)):
+        return ""
+    if lat_f < -90 or lat_f > 90 or lon_f < -180 or lon_f > 180:
+        return ""
+    if abs(lat_f) < 1e-9 and abs(lon_f) < 1e-9:
+        return ""
+    return "%.6f°%s, %.6f°%s" % (
+        abs(lat_f), "N" if lat_f >= 0 else "S",
+        abs(lon_f), "E" if lon_f >= 0 else "W")
+
+
+def _combine_camera(make, model) -> str:
+    make_text = clean_meta_text(make, 40)
+    model_text = clean_meta_text(model, 60)
+    if not make_text and not model_text:
+        return ""
+    if make_text and model_text:
+        if model_text.casefold().startswith(make_text.casefold()):
+            return model_text[:80]
+        return ("%s %s" % (make_text, model_text))[:80]
+    return (make_text or model_text)[:80]
+
+
+def _extract_exif_pillow(path) -> dict:
+    if not PIL_AVAILABLE:
+        return {}
+    out = {}
+    try:
+        with _PILImage.open(str(path)) as im:
+            exif = im.getexif()
+            if not exif:
+                return {}
+            out["camera"] = _combine_camera(exif.get(271), exif.get(272))
+            dt_raw = None
+            try:
+                exif_ifd = exif.get_ifd(0x8769) or {}
+            except Exception:                                   # noqa: BLE001
+                exif_ifd = {}
+            for tag in (0x9003, 0x9004):
+                if isinstance(exif_ifd, dict) and exif_ifd.get(tag):
+                    dt_raw = exif_ifd.get(tag)
+                    break
+                # 有些写入器（含 Pillow 直接写 0x9003）把 DateTimeOriginal 放在 IFD0 顶层
+                if exif.get(tag):
+                    dt_raw = exif.get(tag)
+                    break
+            if not dt_raw:
+                dt_raw = exif.get(0x0132) or exif.get(306)
+            if dt_raw:
+                out["datetime_raw"] = dt_raw
+            try:
+                gps_ifd = exif.get_ifd(0x8825) or {}
+            except Exception:                                   # noqa: BLE001
+                gps_ifd = {}
+            if isinstance(gps_ifd, dict):
+                lat = _gps_coordinate(gps_ifd.get(2), gps_ifd.get(1))
+                lon = _gps_coordinate(gps_ifd.get(4), gps_ifd.get(3))
+                out["location"] = format_gps_location(lat, lon)
+    except Exception:                                           # noqa: BLE001
+        return out
+    return out
+
+
+def _parse_tiff_exif(tiff: bytes) -> dict:
+    """无 Pillow 时的最小 TIFF/EXIF 解析（Make/Model/DateTime/DateTimeOriginal/GPS）。"""
+    if len(tiff) < 8:
+        return {}
+    bo = tiff[:2]
+    if bo == b"II":
+        endian = "<"
+    elif bo == b"MM":
+        endian = ">"
+    else:
+        return {}
+    try:
+        if struct.unpack(endian + "H", tiff[2:4])[0] != 42:
+            return {}
+        ifd0_off = struct.unpack(endian + "I", tiff[4:8])[0]
+    except struct.error:
+        return {}
+    size_map = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8, 11: 4, 12: 8}
+
+    def read_ifd(offset):
+        entries = {}
+        if offset <= 0 or offset + 2 > len(tiff):
+            return entries
+        try:
+            count = struct.unpack(endian + "H", tiff[offset:offset + 2])[0]
+        except struct.error:
+            return entries
+        pos = offset + 2
+        for _ in range(min(count, 512)):
+            if pos + 12 > len(tiff):
+                break
+            try:
+                tag, typ, cnt = struct.unpack(endian + "HHI", tiff[pos:pos + 8])
+            except struct.error:
+                break
+            raw_val = tiff[pos + 8:pos + 12]
+            size = size_map.get(typ, 0) * int(cnt)
+            if size <= 4:
+                val_bytes = raw_val[:size]
+            else:
+                try:
+                    voff = struct.unpack(endian + "I", raw_val)[0]
+                except struct.error:
+                    voff = 0
+                val_bytes = tiff[voff:voff + size] if voff + size <= len(tiff) else b""
+            if typ in (1, 6, 7):                            # BYTE / SBYTE / UNDEFINED
+                value = list(val_bytes)
+            elif typ == 2:                                  # ASCII
+                value = val_bytes.split(b"\x00", 1)[0].decode("ascii", "ignore")
+            elif typ == 3:                                  # SHORT
+                value = [struct.unpack(endian + "H", val_bytes[i:i + 2])[0]
+                         for i in range(0, len(val_bytes) - 1, 2)]
+            elif typ == 4:                                  # LONG
+                value = [struct.unpack(endian + "I", val_bytes[i:i + 4])[0]
+                         for i in range(0, len(val_bytes) - 3, 4)]
+            elif typ == 5:                                  # RATIONAL
+                rats = []
+                for i in range(0, len(val_bytes) - 7, 8):
+                    num, den = struct.unpack(endian + "II", val_bytes[i:i + 8])
+                    rats.append(float(num) / den if den else 0.0)
+                value = rats
+            else:
+                value = []
+            entries[tag] = value
+            pos += 12
+        return entries
+
+    try:
+        ifd0 = read_ifd(ifd0_off)
+        out = {}
+        out["camera"] = _combine_camera(ifd0.get(271), ifd0.get(272))
+        exif_off = ifd0.get(34665)
+        exif_off = exif_off[0] if isinstance(exif_off, list) and exif_off else 0
+        exif_ifd = read_ifd(int(exif_off)) if exif_off else {}
+        dt_raw = (exif_ifd.get(36867) or exif_ifd.get(36868)
+                  or ifd0.get(36867) or ifd0.get(36868) or ifd0.get(306))
+        if dt_raw:
+            out["datetime_raw"] = dt_raw
+        gps_off = ifd0.get(34853)
+        gps_off = gps_off[0] if isinstance(gps_off, list) and gps_off else 0
+        gps_ifd = read_ifd(int(gps_off)) if gps_off else {}
+        lat_ref = gps_ifd.get(1)
+        lon_ref = gps_ifd.get(3)
+        lat_ref = lat_ref[0] if isinstance(lat_ref, list) and lat_ref else ""
+        lon_ref = lon_ref[0] if isinstance(lon_ref, list) and lon_ref else ""
+        lat = _gps_coordinate(gps_ifd.get(2), lat_ref)
+        lon = _gps_coordinate(gps_ifd.get(4), lon_ref)
+        out["location"] = format_gps_location(lat, lon)
+        return out
+    except Exception:                                           # noqa: BLE001
+        return {}
+
+
+def _extract_exif_jpeg_basic(path) -> dict:
+    """无 Pillow 时的 JPEG EXIF 兜底解析（只读 APP1 段，绝不把整图读进内存）。"""
+    try:
+        with open(path, "rb") as f:
+            if f.read(2) != b"\xff\xd8":
+                return {}
+            read_total = 0
+            while read_total < 4 * 1024 * 1024:
+                b = f.read(1)
+                read_total += 1
+                if not b:
+                    break
+                if b != b"\xff":
+                    continue
+                marker = f.read(1)
+                read_total += 1
+                while marker == b"\xff":
+                    marker = f.read(1)
+                    read_total += 1
+                if not marker:
+                    break
+                m = marker[0]
+                if m in (0xd8, 0xd9) or 0xd0 <= m <= 0xd7:
+                    continue
+                seg_len_b = f.read(2)
+                read_total += 2
+                if len(seg_len_b) < 2:
+                    break
+                seg_len = struct.unpack(">H", seg_len_b)[0]
+                if seg_len < 2:
+                    break
+                if m == 0xe1:
+                    data = f.read(seg_len - 2)
+                    read_total += seg_len - 2
+                    if data.startswith(b"Exif\x00\x00"):
+                        return _parse_tiff_exif(data[6:])
+                elif m == 0xda:                                  # Start Of Scan
+                    break
+                else:
+                    f.seek(seg_len - 2, os.SEEK_CUR)
+                    read_total += seg_len - 2
+    except Exception:                                           # noqa: BLE001
+        return {}
+    return {}
+
+
+def media_dimensions(path) -> tuple[int | None, int | None]:
+    """尽力读取图片分辨率（宽, 高）；读不到返回 (None, None)，绝不抛错。"""
+    p = Path(path)
+    if not is_image_name(p.name) or not PIL_AVAILABLE:
+        return None, None
+    try:
+        with _PILImage.open(str(p)) as im:
+            w, h = im.size
+            if w and h:
+                return int(w), int(h)
+    except Exception:                                           # noqa: BLE001
+        pass
+    return None, None
+
+
+def extract_photo_exif(path, file_name: str = "") -> dict:
+    """提取 EXIF 元数据（失败/非图片一律返回空 dict，由调用方兜底）。"""
+    data = _extract_exif_pillow(path)
+    name_low = str(file_name or Path(path).name).lower()
+    if name_low.endswith((".jpg", ".jpeg")):
+        if not data.get("camera") or not data.get("datetime_raw") or not data.get("location"):
+            basic = _extract_exif_jpeg_basic(path)
+            for key, value in basic.items():
+                if value and not data.get(key):
+                    data[key] = value
+    return data
+
+
+def build_photo_metadata(path, *, file_name: str, file_size: int, mtime: float | None,
+                         source_hint: str = "", source_fallback: str = "",
+                         device_model: str = "") -> dict:
+    """新入库/补扫照片的元数据（EXIF 优先，缺省兜底 mtime/默认地点/设备/来源文件夹名）。"""
+    try:
+        mtime_f = float(mtime) if mtime is not None else float(Path(path).stat().st_mtime)
+    except (OSError, TypeError, ValueError):
+        mtime_f = time.time()
+    exif = extract_photo_exif(path, file_name=file_name)
+    taken_ts = _parse_exif_datetime_ts(exif.get("datetime_raw"))
+    if taken_ts is None:
+        taken_ts = mtime_f
+    location = exif.get("location") or META_DEFAULT_LOCATION
+    camera = exif.get("camera") or clean_device_model(device_model) or META_DEFAULT_CAMERA
+    source = normalize_source_label(source_hint, fallback=source_fallback)
+    return {
+        "taken_at": _format_taken_at(taken_ts),
+        "taken_at_ts": float(taken_ts),
+        "location": location,
+        "camera": camera,
+        "source": source,
+        "device_model": clean_device_model(device_model),
+    }
+
+
+def photo_meta_dict(photo: "Photo", meta: dict | None) -> dict:
+    """原照片卡片字段 + 元数据字段（兼容时间线/收藏夹卡片结构）。"""
+    payload = photo.to_dict()
+    meta = meta or {}
+    payload.update({
+        "sha256": meta.get("sha256", ""),
+        "taken_at": meta.get("taken_at") or _format_taken_at(photo.mtime),
+        "taken_at_ts": float(meta.get("taken_at_ts") or photo.mtime),
+        "location": meta.get("location") or META_DEFAULT_LOCATION,
+        "camera": meta.get("camera") or META_DEFAULT_CAMERA,
+        "source": meta.get("source") or META_DEFAULT_SOURCE,
+    })
+    return payload
+
+
+class BackupLedger:
+    """手机备份的 SHA-256 去重账本 + 元数据索引（SQLite，存放于 app_home）。
+
+    - `backup_ledger`：sha256 主键，记录照片元数据与最后已知相对路径；
+    - `backup_file_index`：rel_path → sha256（按路径缓存，文件未变时无需重复哈希）；
+    - 每次操作独立连接 + 进程内锁，兼容 ThreadingHTTPServer 多线程访问。
+    """
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._init_schema()
+
+    def _connect(self):
+        conn = sqlite3.connect(str(self.path), timeout=15.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA busy_timeout=15000")
+        except sqlite3.Error:
+            pass
+        return conn
+
+    def _init_schema(self) -> None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS backup_ledger (
+                        sha256 TEXT PRIMARY KEY,
+                        rel_path TEXT NOT NULL DEFAULT '',
+                        file_name TEXT NOT NULL DEFAULT '',
+                        file_size INTEGER NOT NULL DEFAULT 0,
+                        taken_at TEXT NOT NULL DEFAULT '',
+                        taken_at_ts REAL NOT NULL DEFAULT 0,
+                        location TEXT NOT NULL DEFAULT '默认地点',
+                        camera TEXT NOT NULL DEFAULT '未知设备',
+                        source TEXT NOT NULL DEFAULT '未知来源',
+                        created_at REAL NOT NULL DEFAULT 0,
+                        device_model TEXT NOT NULL DEFAULT '',
+                        mtime REAL NOT NULL DEFAULT 0
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_backup_ledger_rel_path
+                        ON backup_ledger(rel_path);
+                    CREATE TABLE IF NOT EXISTS backup_file_index (
+                        rel_path TEXT PRIMARY KEY,
+                        sha256 TEXT NOT NULL,
+                        file_size INTEGER NOT NULL DEFAULT 0,
+                        mtime REAL NOT NULL DEFAULT 0,
+                        indexed_at REAL NOT NULL DEFAULT 0
+                    );
+                    """
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    @staticmethod
+    def normalize_sha256(raw) -> str:
+        text = str(raw or "").strip().lower()
+        if len(text) != 64:
+            return ""
+        try:
+            int(text, 16)
+        except ValueError:
+            return ""
+        return text
+
+    def all_hashes(self) -> set:
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute("SELECT sha256 FROM backup_ledger").fetchall()
+                return {str(r[0]).lower() for r in rows if r and r[0]}
+            finally:
+                conn.close()
+
+    def existing_hashes(self, hashes) -> set:
+        wanted = [self.normalize_sha256(h) for h in hashes]
+        wanted = [h for h in wanted if h]
+        found = set()
+        if not wanted:
+            return found
+        with self._lock:
+            conn = self._connect()
+            try:
+                for i in range(0, len(wanted), 400):
+                    chunk = wanted[i:i + 400]
+                    marks = ",".join("?" for _ in chunk)
+                    rows = conn.execute(
+                        "SELECT sha256 FROM backup_ledger WHERE sha256 IN (%s)" % marks,
+                        chunk).fetchall()
+                    found.update(str(r[0]).lower() for r in rows)
+            finally:
+                conn.close()
+        return found
+
+    def get(self, sha256: str) -> dict | None:
+        sha = self.normalize_sha256(sha256)
+        if not sha:
+            return None
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT * FROM backup_ledger WHERE sha256 = ?", (sha,)).fetchone()
+                return dict(row) if row else None
+            finally:
+                conn.close()
+
+    def get_by_rel(self, rel_path: str) -> dict | None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT b.* FROM backup_file_index f "
+                    "JOIN backup_ledger b ON b.sha256 = f.sha256 "
+                    "WHERE f.rel_path = ?", (str(rel_path),)).fetchone()
+                return dict(row) if row else None
+            finally:
+                conn.close()
+
+    def meta_by_rels(self, rels) -> dict:
+        rels = [str(r) for r in rels if r]
+        result = {}
+        if not rels:
+            return result
+        with self._lock:
+            conn = self._connect()
+            try:
+                for i in range(0, len(rels), 400):
+                    chunk = rels[i:i + 400]
+                    marks = ",".join("?" for _ in chunk)
+                    rows = conn.execute(
+                        "SELECT f.rel_path AS _index_rel, b.sha256 AS sha256, "
+                        "b.rel_path AS rel_path, b.file_name AS file_name, "
+                        "b.file_size AS file_size, b.taken_at AS taken_at, "
+                        "b.taken_at_ts AS taken_at_ts, b.location AS location, "
+                        "b.camera AS camera, b.source AS source, "
+                        "b.created_at AS created_at, b.device_model AS device_model, "
+                        "b.mtime AS mtime "
+                        "FROM backup_file_index f "
+                        "JOIN backup_ledger b ON b.sha256 = f.sha256 "
+                        "WHERE f.rel_path IN (%s)" % marks, chunk).fetchall()
+                    for row in rows:
+                        item = dict(row)
+                        rel = item.pop("_index_rel", "")
+                        if rel:
+                            result[rel] = item
+            finally:
+                conn.close()
+        return result
+
+    def record(self, sha256: str, *, rel_path: str, file_name: str, file_size: int,
+               meta: dict, mtime: float | None = None, created_at: float | None = None) -> dict:
+        sha = self.normalize_sha256(sha256)
+        if not sha:
+            raise PhotoSorterError("sha256 非法")
+        now = float(created_at if created_at is not None else time.time())
+        mtime_val = float(mtime if mtime is not None else 0.0)
+        params = {
+            "sha256": sha,
+            "rel_path": str(rel_path or ""),
+            "file_name": str(file_name or ""),
+            "file_size": int(file_size or 0),
+            "taken_at": str(meta.get("taken_at") or ""),
+            "taken_at_ts": float(meta.get("taken_at_ts") or 0.0),
+            "location": str(meta.get("location") or META_DEFAULT_LOCATION),
+            "camera": str(meta.get("camera") or META_DEFAULT_CAMERA),
+            "source": str(meta.get("source") or META_DEFAULT_SOURCE),
+            "created_at": now,
+            "device_model": str(meta.get("device_model") or ""),
+            "mtime": mtime_val,
+        }
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    "INSERT INTO backup_ledger (sha256, rel_path, file_name, file_size, "
+                    "taken_at, taken_at_ts, location, camera, source, created_at, "
+                    "device_model, mtime) VALUES (:sha256, :rel_path, :file_name, "
+                    ":file_size, :taken_at, :taken_at_ts, :location, :camera, :source, "
+                    ":created_at, :device_model, :mtime) "
+                    "ON CONFLICT(sha256) DO UPDATE SET "
+                    "rel_path = excluded.rel_path, file_name = excluded.file_name, "
+                    "file_size = excluded.file_size, taken_at = excluded.taken_at, "
+                    "taken_at_ts = excluded.taken_at_ts, location = excluded.location, "
+                    "camera = excluded.camera, source = excluded.source, "
+                    "device_model = excluded.device_model, mtime = excluded.mtime",
+                    params)
+                conn.commit()
+                row = conn.execute(
+                    "SELECT * FROM backup_ledger WHERE sha256 = ?", (sha,)).fetchone()
+                return dict(row)
+            finally:
+                conn.close()
+
+    def set_file_index(self, rel_path: str, sha256: str, file_size: int,
+                       mtime: float) -> None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    "INSERT INTO backup_file_index (rel_path, sha256, file_size, mtime, indexed_at) "
+                    "VALUES (?, ?, ?, ?, ?) ON CONFLICT(rel_path) DO UPDATE SET "
+                    "sha256 = excluded.sha256, file_size = excluded.file_size, "
+                    "mtime = excluded.mtime, indexed_at = excluded.indexed_at",
+                    (str(rel_path), str(sha256), int(file_size), float(mtime), time.time()))
+                conn.commit()
+            finally:
+                conn.close()
+
+    def rename_path(self, old_rel: str, new_rel: str, *,
+                    file_name: str = "", file_size: int | None = None,
+                    mtime: float | None = None) -> dict:
+        """重命名/移动后同步账本与路径缓存（元数据与 created_at 原样保留）。"""
+        old = str(old_rel or "").strip()
+        new = str(new_rel or "").strip()
+        if not old or not new or old == new:
+            return {"updated": 0, "old_rel": old, "new_rel": new}
+        updated = 0
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT sha256, file_size, mtime FROM backup_file_index WHERE rel_path = ?",
+                    (old,)).fetchone()
+                if row is not None:
+                    sha = str(row["sha256"])
+                    size = int(row["file_size"] if file_size is None else file_size)
+                    mt = float(row["mtime"] if mtime is None else mtime)
+                    name = str(file_name or new.rsplit("/", 1)[-1])
+                    conn.execute("DELETE FROM backup_file_index WHERE rel_path = ?", (old,))
+                    conn.execute(
+                        "INSERT INTO backup_file_index (rel_path, sha256, file_size, mtime, indexed_at) "
+                        "VALUES (?, ?, ?, ?, ?) ON CONFLICT(rel_path) DO UPDATE SET "
+                        "sha256 = excluded.sha256, file_size = excluded.file_size, "
+                        "mtime = excluded.mtime, indexed_at = excluded.indexed_at",
+                        (new, sha, size, mt, time.time()))
+                    cur = conn.execute(
+                        "UPDATE backup_ledger SET rel_path = ?, file_name = ?, "
+                        "file_size = ?, mtime = ? WHERE sha256 = ?",
+                        (new, name, size, mt, sha))
+                    updated = int(cur.rowcount or 0)
+                    conn.commit()
+            finally:
+                conn.close()
+        return {"updated": updated, "old_rel": old, "new_rel": new}
+
+    def sync_photos(self, root, photos, trash_dir_name: str = DEFAULT_TRASH_DIR) -> dict:
+        """惰性补扫图库已有照片：新增/变化文件计算 sha256 并补全元数据，未变文件走路径缓存。
+
+        返回 `{"total": 当前照片数, "indexed_now": 本次补扫数, "hashed_bytes": 本次哈希字节数}`。
+        """
+        root_p = Path(root).resolve()
+        photo_list = list(photos or [])
+        current = {p.rel: p for p in photo_list}
+        indexed_now = 0
+        hashed_bytes = 0
+        with self._lock:
+            conn = self._connect()
+            try:
+                index_rows = {
+                    str(row["rel_path"]): dict(row)
+                    for row in conn.execute(
+                        "SELECT rel_path, sha256, file_size, mtime FROM backup_file_index").fetchall()
+                }
+                ledger_shas = {
+                    str(row[0]).lower()
+                    for row in conn.execute("SELECT sha256 FROM backup_ledger").fetchall()
+                }
+                now = time.time()
+                for photo in photo_list:
+                    row = index_rows.get(photo.rel)
+                    if (row
+                            and int(row.get("file_size") or 0) == int(photo.size)
+                            and abs(float(row.get("mtime") or 0.0) - float(photo.mtime)) < 1e-6
+                            and str(row.get("sha256") or "").lower() in ledger_shas):
+                        continue
+                    path = root_p / Path(*photo.rel.split("/"))
+                    if not path.is_file():
+                        continue
+                    try:
+                        sha = compute_file_sha256(path)
+                    except OSError:
+                        continue
+                    if not sha:
+                        continue
+                    if sha not in ledger_shas:
+                        meta = build_photo_metadata(
+                            path, file_name=path.name, file_size=int(photo.size),
+                            mtime=float(photo.mtime),
+                            source_fallback=source_fallback_from_rel(photo.rel))
+                        conn.execute(
+                            "INSERT OR IGNORE INTO backup_ledger (sha256, rel_path, file_name, "
+                            "file_size, taken_at, taken_at_ts, location, camera, source, "
+                            "created_at, device_model, mtime) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            (sha, photo.rel, path.name, int(photo.size),
+                             meta["taken_at"], float(meta["taken_at_ts"]),
+                             meta["location"], meta["camera"], meta["source"],
+                             now, meta["device_model"], float(photo.mtime)))
+                        ledger_shas.add(sha)
+                    else:
+                        # 分类移动/重命名后同步账本里的当前路径（元数据/created_at 保持不变）
+                        conn.execute(
+                            "UPDATE backup_ledger SET rel_path = ?, file_name = ?, "
+                            "file_size = ?, mtime = ? WHERE sha256 = ?",
+                            (photo.rel, path.name, int(photo.size), float(photo.mtime), sha))
+                    conn.execute(
+                        "INSERT INTO backup_file_index (rel_path, sha256, file_size, mtime, indexed_at) "
+                        "VALUES (?, ?, ?, ?, ?) ON CONFLICT(rel_path) DO UPDATE SET "
+                        "sha256 = excluded.sha256, file_size = excluded.file_size, "
+                        "mtime = excluded.mtime, indexed_at = excluded.indexed_at",
+                        (photo.rel, sha, int(photo.size), float(photo.mtime), now))
+                    index_rows[photo.rel] = {
+                        "rel_path": photo.rel, "sha256": sha,
+                        "file_size": int(photo.size), "mtime": float(photo.mtime),
+                    }
+                    indexed_now += 1
+                    hashed_bytes += int(photo.size)
+                stale = [rel for rel in index_rows if rel not in current]
+                for i in range(0, len(stale), 400):
+                    chunk = stale[i:i + 400]
+                    marks = ",".join("?" for _ in chunk)
+                    conn.execute(
+                        "DELETE FROM backup_file_index WHERE rel_path IN (%s)" % marks, chunk)
+                conn.commit()
+            finally:
+                conn.close()
+        return {
+            "total": len(photo_list),
+            "indexed_now": indexed_now,
+            "hashed_bytes": hashed_bytes,
+        }
+
+
+def facet_counts(metas: Sequence[dict], key: str, default: str = "") -> list[dict]:
+    counter = Counter()
+    for meta in metas or ():
+        value = clean_meta_text((meta or {}).get(key), 80) or default
+        if value:
+            counter[value] += 1
+    return [{"value": value, "count": count}
+            for value, count in sorted(counter.items(), key=lambda pair: (-pair[1], pair[0]))]
