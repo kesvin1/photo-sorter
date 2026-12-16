@@ -4,6 +4,8 @@
 
 A local-first photo/video organizer with direct device-to-device mobile access. The desktop app browses, classifies, favorites and trashes media; the Android app (or mobile web page) can browse, download originals, move items to the desktop recycle bin, and back up phone albums to the PC. **Photos and videos never pass through any relay server.**
 
+> If you find it useful, feel free to make a video, share or repost it, and give my Douyin a like!
+
 > Note: the desktop executable, release assets and repository keep the `PhotoSorter` / `photo-sorter` names for continuity; the product's Chinese name is **归图（GuiTu）**.
 
 - **Desktop**: portable Windows bundle (`PhotoSorter-win-x64.zip`, extract and double-click `PhotoSorter.exe`; the mobile APK is bundled inside), borderless app window, system-tray background mode, optional auto-start, local HTTP service with local/LAN authentication, categories and nested sub-libraries, virtual libraries (source/camera/place), batch classify, favorites, recycle bin, multi-step undo, WebP thumbnails, video playback, resume classification, drag-and-drop direct import, rename and detailed info.
